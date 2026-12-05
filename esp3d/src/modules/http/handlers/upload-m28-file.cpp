@@ -731,6 +731,12 @@ inline bool finalize_upload(const HTTPUpload &upload, String& error)
 {
     clear_rx_blocking();
 
+    // finalization may be called in case of abortion due to out of order packets - need to resync again
+    if (!update_printer_sync_number())
+    {
+        m28_log("finalize_upload can't update sync number! Most likely file close command will fail!");
+    }
+
     // Close file on printer
     String file_close_response;
     auto file_close = BinaryPacket::FileClose();
@@ -909,10 +915,11 @@ void HTTP_Server::M28Fileupload()
     HTTPUpload& upload = _webserver->upload();
     if (upload.status == UPLOAD_FILE_START)
     {
+        mute_usb_serial_service(true);
+
         if (initialize_upload(upload, _webserver))
         {
             _upload_status = UPLOAD_STATUS_ONGOING;
-            mute_usb_serial_service(true);
         }
         else
         {

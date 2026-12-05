@@ -67,6 +67,8 @@ constexpr uint16_t kPacketSize = 64;
 constexpr uint16_t kMaxPayload = kPacketSize - kHeaderSize - kFooterSize;
 
 constexpr uint8_t kWindow = M28_UPLOAD_WINDOW;
+// Packets per USB transfer: fewer, larger transfers than one per packet
+constexpr size_t kTxBatch = 4 * kPacketSize;
 static_assert(kWindow >= 1 && kWindow <= 64 && (kWindow & (kWindow - 1)) == 0,
               "M28_UPLOAD_WINDOW must be a power of two between 1 and 64");
 
@@ -301,6 +303,12 @@ class M28Session {
 
   bool active() const { return _active; }
   const String& stored_path() const { return _path; }
+  // payload bytes the printer has acknowledged (the window is still in flight)
+  uint32_t acked_bytes() const {
+    const uint32_t in_flight =
+        static_cast<uint8_t>(_next - _base) * static_cast<uint32_t>(_payload);
+    return _bytes > in_flight ? _bytes - in_flight : 0;
+  }
 
  private:
   void reset_state();
@@ -322,6 +330,7 @@ class M28Session {
   void on_resend_request(uint8_t sync);
   bool service(String& error);
   void send_slot(uint8_t sync);
+  void flush_tx();
   bool queue_packet(uint8_t meta, const uint8_t* payload, uint16_t len,
                     String& error);
   bool wait_acked(String& error);
@@ -343,6 +352,8 @@ class M28Session {
   uint8_t _resend_rounds = 0;
   uint32_t _last_progress_ms = 0;
   uint16_t _payload = kMaxPayload;
+  uint8_t _tx[kTxBatch];  // packets waiting for flush_tx()
+  size_t _tx_len = 0;
 
   bool _expect_pft = false;
   bool _pft_seen = false;
@@ -370,6 +381,7 @@ void M28Session::reset_state() {
   _resend_rounds = 0;
   _last_progress_ms = 0;
   _payload = kMaxPayload;
+  _tx_len = 0;
   _expect_pft = _pft_seen = _ss_seen = false;
   _pft = "";
   _fatal = "";
@@ -591,12 +603,29 @@ void M28Session::on_resend_request(uint8_t sync) {
   _last_progress_ms = millis();
 }
 
+// Queues a packet for sending; flush_tx() writes the batch
 void M28Session::send_slot(uint8_t sync) {
   const Packet& packet = _window[sync & (kWindow - 1)];
-  if (!serial_write(packet.data, packet.size)) {
-    // resent after an ack timeout
-    m28_log("Serial write failed for packet %u", (unsigned)sync);
+  if (_tx_len + packet.size > sizeof(_tx)) {
+    flush_tx();
   }
+  memcpy(&_tx[_tx_len], packet.data, packet.size);
+  _tx_len += packet.size;
+  if (_tx_len + kPacketSize > sizeof(_tx)) {
+    flush_tx();
+  }
+}
+
+// Called before every wait, and when the batch is full
+void M28Session::flush_tx() {
+  if (_tx_len == 0) {
+    return;
+  }
+  if (!serial_write(_tx, _tx_len)) {
+    // resent after an ack timeout
+    m28_log("Serial write of %u bytes failed", (unsigned)_tx_len);
+  }
+  _tx_len = 0;
 }
 
 // Processes printer responses, resends and ack timeouts
@@ -637,6 +666,7 @@ bool M28Session::queue_packet(uint8_t meta, const uint8_t* payload,
     if (!service(error)) {
       return false;
     }
+    flush_tx();
     vTaskDelay(1);
   }
   _window[_next & (kWindow - 1)].build(meta, _next, payload, len);
@@ -655,6 +685,7 @@ bool M28Session::wait_acked(String& error) {
     if (!service(error)) {
       return false;
     }
+    flush_tx();
     vTaskDelay(1);
   }
   return true;
@@ -675,6 +706,7 @@ bool M28Session::file_command(uint8_t meta, const uint8_t* payload,
     } else if (!service(error)) {
       ok = false;
     } else {
+      flush_tx();
       vTaskDelay(1);
     }
   }
@@ -685,6 +717,7 @@ bool M28Session::file_command(uint8_t meta, const uint8_t* payload,
 
 // SYNC is answered in any stream state: "ss<expected sync>,..."
 bool M28Session::query_sync(uint32_t timeout_ms, String& error) {
+  flush_tx();
   _ss_seen = false;
   Packet packet;
   packet.build(kMetaSync, 0, nullptr, 0);
@@ -849,6 +882,7 @@ bool M28Session::write(const uint8_t* data, size_t len, String& error) {
     offset += chunk;
     _bytes += chunk;
   }
+  flush_tx();
   report_progress(false);
   return true;
 }
@@ -905,6 +939,7 @@ void M28Session::abort() {
   if (!_active) {
     return;
   }
+  _tx_len = 0;  // unsent packets of the failed transfer
   if (printer_connected()) {
     String error;
     if (_binary && query_sync(1000, error)) {
@@ -931,7 +966,8 @@ void M28Session::abort() {
 }
 
 M28Session g_session;
-String g_message;  // stored file name or last error, for the final answer
+String g_message;      // stored file name or last error, for the final answer
+uint32_t g_total = 0;  // file size announced by the WebUI ("<file>S" argument)
 
 }  // namespace
 
@@ -960,18 +996,25 @@ void HTTP_Server::M28Fileupload() {
       }
       g_message = "";
       _upload_status = UPLOAD_STATUS_NONE;
+      g_total = _webserver->hasArg(upload.filename + "S")
+                    ? _webserver->arg(upload.filename + "S").toInt()
+                    : 0;
       mute_serial_service(true);
       if (g_session.begin(upload.filename, error)) {
         _upload_status = UPLOAD_STATUS_ONGOING;
+        pushUploadProgress(0, g_total);
       } else {
         error_code = ESP_ERROR_START_UPLOAD;
       }
       break;
 
     case UPLOAD_FILE_WRITE:
-      if (_upload_status == UPLOAD_STATUS_ONGOING &&
-          !g_session.write(upload.buf, upload.currentSize, error)) {
-        error_code = ESP_ERROR_UPLOAD;
+      if (_upload_status == UPLOAD_STATUS_ONGOING) {
+        if (g_session.write(upload.buf, upload.currentSize, error)) {
+          pushUploadProgress(g_session.acked_bytes(), g_total);
+        } else {
+          error_code = ESP_ERROR_UPLOAD;
+        }
       }
       break;
 
@@ -981,6 +1024,7 @@ void HTTP_Server::M28Fileupload() {
         if (g_session.finish(error, warning)) {
           _upload_status = UPLOAD_STATUS_SUCCESSFUL;
           g_message = g_session.stored_path();
+          pushUploadProgress(g_total, g_total);
           if (!warning.isEmpty()) {
             esp3d_log_e("%s", warning.c_str());
           }

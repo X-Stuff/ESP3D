@@ -80,6 +80,7 @@ void HTTP_Server::WebUpdateUpload() {
           pushError(ESP_ERROR_NOT_ENOUGH_SPACE, "Upload rejected");
         }
         last_upload_update = 0;
+        pushUploadProgress(0, downloadsize);
         if (_upload_status != UPLOAD_STATUS_FAILED) {
           if (!Update.begin(
                   UPDATE_SIZE)) {  // start with unknown = max available size
@@ -119,8 +120,11 @@ void HTTP_Server::WebUpdateUpload() {
                                       ESP3DAuthenticationLevel::admin);
             }
           }
-          if (Update.write(upload.buf, upload.currentSize) !=
+          if (Update.write(upload.buf, upload.currentSize) ==
               upload.currentSize) {
+            pushUploadProgress(upload.totalSize + upload.currentSize,
+                               downloadsize);
+          } else {
             _upload_status = UPLOAD_STATUS_FAILED;
             esp3d_commands.dispatch(
                 "Update write failed", ESP3DClientType::remote_screen, no_id,

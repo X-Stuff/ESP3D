@@ -55,6 +55,7 @@ class HTTP_Server {
  private:
   static void pushError(int code, const char* st, uint16_t web_error = 500,
                         uint16_t timeout = 1000);
+  static void pushUploadProgress(uint32_t done, uint32_t total);
   static void cancelUpload();
   static bool _started;
   static WEBSERVER* _webserver;

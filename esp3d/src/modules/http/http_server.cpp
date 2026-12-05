@@ -210,6 +210,33 @@ void HTTP_Server::pushError(int code, const char* st, uint16_t web_error,
   }
 }
 
+// Real upload progress for the WebUI ("PROGRESS:<percent>"): the browser only
+// knows how much it gave to the network stack, which can be the whole file
+// long before the board has processed it. done == 0 starts a new upload.
+void HTTP_Server::pushUploadProgress(uint32_t done, uint32_t total) {
+  static uint32_t last_percent = UINT32_MAX;
+  static uint32_t last_ms = 0;
+  if (total == 0 || !websocket_terminal_server.started()) {
+    return;
+  }
+  uint32_t percent = (uint64_t)done * 100 / total;
+  if (percent > 100) {
+    percent = 100;
+  }
+  if (done == 0) {
+    last_percent = UINT32_MAX;
+  }
+  if (percent == last_percent ||
+      (percent != 0 && percent != 100 && millis() - last_ms < 250)) {
+    return;
+  }
+  last_percent = percent;
+  last_ms = millis();
+  String msg = "PROGRESS:" + String(percent);
+  websocket_terminal_server.pushMSG(websocket_terminal_server.get_currentID(),
+                                    msg.c_str());
+}
+
 void HTTP_Server::cancelUpload() {
   HTTPUpload& upload = _webserver->upload();
   upload.status = UPLOAD_FILE_ABORTED;

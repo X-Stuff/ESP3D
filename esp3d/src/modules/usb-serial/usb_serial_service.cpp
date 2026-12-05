@@ -47,7 +47,7 @@ ESP3DUsbSerialService esp3d_usb_serial_service;
   (0)  // 0: None, 1: Odd, 2: Even, 3: Mark, 4: Space
 // Task parameters
 #define ESP3D_USB_SERIAL_RX_BUFFER_SIZE 512
-#define ESP3D_USB_SERIAL_TX_BUFFER_SIZE 128
+#define ESP3D_USB_SERIAL_TX_BUFFER_SIZE 256
 // Wait this long for the device to accept data. The library default (100ms)
 // is shorter than a printer can stall while writing to its SD card.
 #define ESP3D_USB_SERIAL_TX_TIMEOUT_MS 1000

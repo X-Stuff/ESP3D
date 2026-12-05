@@ -48,6 +48,9 @@ ESP3DUsbSerialService esp3d_usb_serial_service;
 // Task parameters
 #define ESP3D_USB_SERIAL_RX_BUFFER_SIZE 512
 #define ESP3D_USB_SERIAL_TX_BUFFER_SIZE 128
+// Wait this long for the device to accept data. The library default (100ms)
+// is shorter than a printer can stall while writing to its SD card.
+#define ESP3D_USB_SERIAL_TX_TIMEOUT_MS 1000
 
 #define ESP3D_USB_SERIAL_TASK_SIZE 4096
 #if CONFIG_FREERTOS_UNICORE
@@ -477,7 +480,8 @@ size_t ESP3DUsbSerialService::writeBytes(const uint8_t *buffer, size_t size) {
     const char* bulk_char = (const char *)buffer + i * tx_buffer_size;
     esp3d_log("writeBytes [%d/%d]: '%.*s'", (i + 1), num_tx, tx_size, bulk_char);
 
-    auto ret = _vcp_ptr->tx_blocking((uint8_t*)bulk_char, tx_size);
+    auto ret = _vcp_ptr->tx_blocking((uint8_t*)bulk_char, tx_size,
+                                      ESP3D_USB_SERIAL_TX_TIMEOUT_MS);
     if (ret != ESP_OK) {
       esp3d_log_e("tx_blocking failed: 0x%X", ret);
       esp3d_log_e("Failed to send message");

@@ -28,6 +28,11 @@
 #endif  // ARDUINO_ARCH_ESP8266
 #include "../../authentication/authentication_service.h"
 
+#if defined(ARDUINO_ARCH_ESP32)
+// upload-m28-file.cpp: name stored on the printer SD, or the last error
+extern const String& m28_upload_message();
+#endif  // ARDUINO_ARCH_ESP32
+
 void HTTP_Server::handleM28Upload() {
   ESP3DAuthenticationLevel auth_level =
       AuthenticationService::getAuthenticatedLevel();
@@ -36,14 +41,24 @@ void HTTP_Server::handleM28Upload() {
     _webserver->send(401, "text/plain", "Wrong authentication!");
     return;
   }
+  String message;
+#if defined(ARDUINO_ARCH_ESP32)
+  message = m28_upload_message();
+  message.replace("\"", "'");
+#endif  // ARDUINO_ARCH_ESP32
   if ((_upload_status == UPLOAD_STATUS_FAILED) ||
       (_upload_status == UPLOAD_STATUS_CANCELLED)) {
-    _webserver->send(500, "text/plain", "Upload failed!");
+    _webserver->send(500, "text/plain", "Upload failed! " + message);
     _upload_status = UPLOAD_STATUS_NONE;
     return;
   }
-  // no error
-  _webserver->send(200, "text/plain", "{\"status\":\"ok\"}");
+  // no error, report the 8.3 name the file got on the printer SD card
+  String json = "{\"status\":\"ok\"";
+  if (_upload_status == UPLOAD_STATUS_SUCCESSFUL && !message.isEmpty()) {
+    json += ",\"filename\":\"" + message + "\"";
+  }
+  json += "}";
+  _webserver->send(200, "text/plain", json);
   _upload_status = UPLOAD_STATUS_NONE;
 }
 

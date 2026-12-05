@@ -1,5 +1,11 @@
 /*
- upload-m28-files.cpp - ESP3D http handle
+ upload-m28-file.cpp - ESP3D http handle
+
+ Uploads a file to the printer's SD card with the Marlin binary file transfer
+ protocol ("M28 B1", needs BINARY_FILE_TRANSFER enabled in Marlin).
+
+ Protocol reference (packet format, sync numbers, ok/rs/ss/PFT responses):
+ https://github.com/MarlinFirmware/Marlin/blob/bugfix-2.1.x/Marlin/src/feature/binary_stream.h
 
  Copyright (c) 2024. All rights reserved.
 
@@ -18,1207 +24,995 @@
  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 #include "../../../include/esp3d_config.h"
-#if defined(HTTP_FEATURE) && (COMMUNICATION_PROTOCOL == RAW_SERIAL) && defined(ARDUINO_ARCH_ESP32)
+#if defined(HTTP_FEATURE) && (COMMUNICATION_PROTOCOL == RAW_SERIAL) && \
+    defined(ARDUINO_ARCH_ESP32)
 // at the moment only ESP32 is supported
 #include <WebServer.h>
 
-#include "../http_server.h"
-#include "../../authentication/authentication_service.h"
-#include "../../../core/esp3d_settings.h"
+#include <algorithm>
+#include <vector>
 
-//#define m28_log(...) esp3d_log(__VA_ARGS__)
-#define m28_log(...) esp3d_log_d(__VA_ARGS__)
+#include "../../authentication/authentication_service.h"
+#include "../http_server.h"
 
 #ifdef USB_SERIAL_FEATURE
-    #include "../../usb-serial/usb_serial_service.h"
-    #define SerialService esp3d_usb_serial_service
+#include "../../usb-serial/usb_serial_service.h"
+#define SerialService esp3d_usb_serial_service
 #else
-    #include "../../serial/serial_service.h"
-    #define SerialService esp3d_serial_service
+#include "../../serial/serial_service.h"
+#define SerialService esp3d_serial_service
 #endif
 
-// Maximum allowed serial transmission speed
-#ifdef UPLOAD_THROTTLING_MAX_SPEED
-#define UPLOAD_THROTTLING_ENABLED 1
-#else
-#define UPLOAD_THROTTLING_ENABLED 0
-#define UPLOAD_THROTTLING_MAX_SPEED (unsigned int)-1
+#define m28_log(...) esp3d_log_d(__VA_ARGS__)
+
+// Number of packets sent ahead of the printer's acknowledgements.
+// M28_UPLOAD_WINDOW * 64 bytes must fit in the printer's serial RX buffer
+// (Marlin RX_BUFFER_SIZE): when the printer is busy writing to the SD card the
+// UART keeps receiving, and anything beyond the buffer is lost.
+#ifndef M28_UPLOAD_WINDOW
+#define M28_UPLOAD_WINDOW 16
 #endif
 
-#define SERIAL_NEWLINE "\n"
+namespace {
 
-/**
- *  Generic read function that waits for response from serial.
- *
- * MaxSize - size of buffer where response will be stored (you need lesser size for smaller responses)
- *
- * @param response - expected response from serial, if nullptr - will just read everything, during @wait_ms
- * @param out_read - optional output buffer to store read data
- * @param wait_ms  - how long to wait for target response phrase
- *
- * @return true if expected response was received, false otherwise
- */
-template<size_t MaxSize = 512> bool wait_serial_response(const char* response, String* out_read = nullptr, uint32_t wait_ms = 1000);
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
 
-namespace impl
-{
-/** Explicit implementation for string */
-inline size_t send_serial(const String& arg)
-{
-    return SerialService.writeBytes((const uint8_t*)arg.c_str(), arg.length());
+constexpr uint16_t kHeaderSize = 8;
+constexpr uint16_t kFooterSize = 2;
+// 64 bytes on the wire per packet: one USB full-speed packet, and below
+// Marlin's MAX_CMD_SIZE (96) packet buffer.
+constexpr uint16_t kPacketSize = 64;
+constexpr uint16_t kMaxPayload = kPacketSize - kHeaderSize - kFooterSize;
+
+constexpr uint8_t kWindow = M28_UPLOAD_WINDOW;
+static_assert(kWindow >= 1 && kWindow <= 64 && (kWindow & (kWindow - 1)) == 0,
+              "M28_UPLOAD_WINDOW must be a power of two between 1 and 64");
+
+constexpr uint32_t kAckTimeoutMs = 2000;      // no progress -> resend window
+constexpr uint8_t kMaxResendRounds = 10;      // resend rounds without progress
+constexpr uint32_t kCommandTimeoutMs = 3000;  // ASCII command response
+constexpr uint32_t kFileOpTimeoutMs = 10000;  // SD open/close can be slow
+constexpr uint32_t kProgressReportMs = 5000;
+
+// meta byte = protocol << 4 | type (Marlin binary_stream.h)
+constexpr uint8_t kMetaSync = 0x01;         // CONTROL/SYNC, not sequenced
+constexpr uint8_t kMetaStreamClose = 0x02;  // CONTROL/CLOSE, back to ASCII
+constexpr uint8_t kMetaFileOpen = 0x11;
+constexpr uint8_t kMetaFileClose = 0x12;
+constexpr uint8_t kMetaFileWrite = 0x13;
+constexpr uint8_t kMetaFileAbort = 0x14;
+
+// ---------------------------------------------------------------------------
+// Serial helpers
+// ---------------------------------------------------------------------------
+
+inline bool printer_connected() {
+#ifdef USB_SERIAL_FEATURE
+  return SerialService.started() && SerialService.isConnected();
+#else
+  return SerialService.started();
+#endif
 }
 
-/** Explicit implementation for char* */
-inline size_t send_serial(const char* arg)
-{
-    return SerialService.writeBytes((const uint8_t*)arg, strlen(arg));
+// While muted, the serial service does not turn printer output into messages
+// for the clients; readBytes() still returns everything.
+inline void mute_serial_service(bool mute) {
+#ifdef USB_SERIAL_FEATURE
+  SerialService.mute(mute);
+#else
+  (void)mute;
+#endif
 }
 
-/** Explicit implementation for arbitrary data with size, coupled into tuple */
-template<typename TData, typename TNum> inline size_t send_serial(const std::tuple<TData*, TNum>& arg)
-{
-    return SerialService.writeBytes(reinterpret_cast<const uint8_t*>(std::get<0>(arg)), std::get<1>(arg));
-}
+inline bool serial_write(const uint8_t* data, size_t len) {
+  return SerialService.writeBytes(data, len) == len;
 }
 
-/** Templated packed version allows to use it like: send_serial("abc", my_string, make_tuple(data, size));  */
-template<typename... Args> inline size_t send_serial(Args... args)
-{
-    // Use a fold expression to call send_serial for each argument
-    return (impl::send_serial(args) + ...);
+inline bool serial_write(const String& text) {
+  return serial_write(reinterpret_cast<const uint8_t*>(text.c_str()),
+                      text.length());
 }
 
-/**
- *  Upload update helper structure
- */
-struct UploadProgress
-{
-    UploadProgress(uint32_t threshold_ms = 10000) : report_threshold(threshold_ms) { }
+inline bool starts_with(const char* text, const char* prefix) {
+  return strncmp(text, prefix, strlen(prefix)) == 0;
+}
 
-    /** Initalize with filename and total size */
-    void init(const String& filename, const uint32_t overall_size);
+// "ok12" with prefix "ok" -> 12, -1 if the prefix is not followed by a number
+int number_after(const char* line, const char* prefix) {
+  if (!starts_with(line, prefix)) {
+    return -1;
+  }
+  const char* digits = line + strlen(prefix);
+  if (!isdigit(static_cast<unsigned char>(*digits))) {
+    return -1;
+  }
+  return atoi(digits);
+}
 
-    /**
-     *  Update and calculate stats:
-     *
-     * @param uploaded_size - how much data was uploaded (sent to UART)
-     *
-     * @param delta_millis  - delta time that took to send data to UART only
-     *                        this needed to calculate real speed of UART transmission
-     *                        and throttling application.
-     */
-    void update(const uint32_t uploaded_size, uint32_t delta_millis);
+// Answer that ends an ASCII command: "ok" or "ok <extra>" (ADVANCED_OK)
+inline bool is_ascii_ok(const char* line) {
+  return strcmp(line, "ok") == 0 || starts_with(line, "ok ");
+}
 
-    /** Make last report */
-    void finish();
+// Splits the printer output into lines.
+class LineReader {
+ public:
+  void reset() {
+    _rx_len = _rx_pos = _len = 0;
+    _line[0] = 0;
+  }
 
-    /** Return last calculated AVG upload speed in Bytes/s */
-    inline uint32_t speed() const { return current_speed; }
-
-private:
-
-    /** Total bytes to be uploaded */
-    uint32_t total;
-
-    /** Total uploaded to the moment */
-    uint32_t uploaded;
-
-    /** Calculated AVG speed during the update() call */
-    uint32_t current_speed;
-
-    /** Timestamp upload started at */
-    unsigned long started_at;
-
-    /** Delay between report logs */
-    unsigned long report_threshold;
-
-    /** Timestamp of last reported log */
-    unsigned long last_reported;
-
-private:
-    /** snprintf buffer */
-    static char buffer[512];
-
-} g_UploadProgress;
-
-/**
- *  Binary transfer protocol packet.
- * https://github.com/MarlinFirmware/Marlin/blob/74c81117c355612f40061cc07fbad8a619fc5677/Marlin/src/feature/binary_stream.h
- */
-union BinaryPacket
-{
-    //  Should fit USB EP size (USB1.1 is 64 bytes, usually cdc chips implement this standard)
-    // You can transfer value up to MAX_CMD_SIZE constant (in marlin firmware) which is 96
-    // But because of the way how marlin reads binary packets you will get a lot of 20ms delays
-    // which *singificantly* slows down the transfer speed.
-    static constexpr uint16_t MAX_PACKET_SIZE = 64;
-
-    // Actual payload size (10 bytes protocol overhead)
-    static constexpr uint16_t MAX_DATA_SIZE = MAX_PACKET_SIZE - 10;
-
-    enum class Protocol : uint8_t { CONTROL = 0 << 4, FILE_TRANSFER = 1 << 4, INVALID = 2 << 4 };
-
-    enum class ProtocolControl : uint8_t { SYNC = 1, CLOSE };
-
-    enum class FileTransfer : uint8_t { QUERY, OPEN, CLOSE, WRITE, ABORT };
-
-    static constexpr auto META_SYNC = (uint8_t)Protocol::CONTROL | (uint8_t)ProtocolControl::SYNC;
-
-    static constexpr auto META_CLOSE = (uint8_t)Protocol::CONTROL | (uint8_t)ProtocolControl::CLOSE;
-
-    static constexpr auto META_FILEQUERY = (uint8_t)Protocol::FILE_TRANSFER | (uint8_t)FileTransfer::QUERY;
-
-    static constexpr auto META_FILEOPEN = (uint8_t)Protocol::FILE_TRANSFER | (uint8_t)FileTransfer::OPEN;
-
-    static constexpr auto META_FILEWRITE = (uint8_t)Protocol::FILE_TRANSFER | (uint8_t)FileTransfer::WRITE;
-
-    static constexpr auto META_FILECLOSE = (uint8_t)Protocol::FILE_TRANSFER | (uint8_t)FileTransfer::CLOSE;
-
-    /**
-     *  From Marlin firmware:
-     *  https://github.com/MarlinFirmware/Marlin/blob/74c81117c355612f40061cc07fbad8a619fc5677/Marlin/src/feature/binary_stream.h#L260
-     */
-    static uint32_t Checksum(uint32_t cs, uint8_t value)
-    {
-        uint16_t cs_low = (((cs & 0xFF) + value) % 255);
-        return ((((cs >> 8) + cs_low) % 255) << 8)  | cs_low;
-    }
-
-    /** Packet header 8 bytes */
-    struct
-    {
-        /**
-         * Magic token from Marlin firmware:
-         *  https://github.com/MarlinFirmware/Marlin/blob/74c81117c355612f40061cc07fbad8a619fc5677/Marlin/src/feature/binary_stream.h#L212
-         */
-        uint16_t token = 0xB5AD;
-
-        /** Number of packet in sequeuence */
-        uint8_t sync = 0;
-
-        /** protocol and control */
-        uint8_t meta = META_SYNC;
-
-        /** Data length (sending part of the file) */
-        uint16_t size = 0;
-
-        /** Header checksum (validate e.g. size is correct) */
-        uint16_t checksum = 0;
-
-    } header;
-
-    /**
-     *  Construct binary packet with specific type and data:
-     *
-     * @param type   - packet type (CONTROL or FILE_TRANSFER, for control type are also SYNC and CLOSE)
-     * @param buffer - data buffer - data to send (if type is FILE_TRANSFER)
-     * @param len    - length of data buffer (if type is FILE_TRANSFER)
-     * @param sync    - packet number in sequence (if type is FILE_TRANSFER, CONTROL packets usually the only packets)
-     */
-    BinaryPacket(uint8_t type, const uint8_t* buffer, uint16_t len, uint32_t sync)
-    {
-        if (len > MAX_DATA_SIZE)
-        {
-            esp3d_log_e("M28 Binary transfer packet size is too big! (max %d, got %d). Will be truncated!", MAX_DATA_SIZE, len);
+  // Returns true when a complete line is available in line()
+  bool poll() {
+    for (;;) {
+      if (_rx_pos >= _rx_len) {
+        _rx_pos = 0;
+        _rx_len = SerialService.readBytes(_rx, sizeof(_rx));
+        if (_rx_len == 0 || _rx_len > sizeof(_rx)) {
+          _rx_len = 0;
+          return false;
         }
-
-        header.token = 0xB5AD;
-        header.meta = type;
-        header.size = min(len, MAX_DATA_SIZE);
-        header.sync = sync % 256;
-
-        // index from where checksum should be calculated
-        constexpr static int ChecksumStart = 2;
-
-        // index where header checksum ends
-        constexpr static int ChecksumHeaderEnd = 5;
-
-        // index where packet data starts (next byte after header)
-        constexpr static int DataStart = sizeof(header);
-
-        const auto length = sizeof(header) + header.size;
-        uint16_t checksum = 0;
-
-        for (size_t i = ChecksumStart; i < length; i++)
-        {
-            if (i >= DataStart)
-            {
-                data[i] = buffer[i - DataStart];
-            }
-
-            checksum = Checksum(checksum, data[i]);
-
-            // Header checksum
-            if (i == ChecksumHeaderEnd)
-            {
-                header.checksum = checksum;
-            }
-        }
-
-        // Complete checksum of packet
-        *(uint16_t*)(&data[length]) = checksum;
-    }
-
-    // Close binary stream packet
-    static BinaryPacket StreamClose()
-    {
-        // Unfortunately marlin has some bug or whatever, it at least 1 byte of payload to close the file
-        return BinaryPacket(META_CLOSE, nullptr, 0, SyncNumber);
-    }
-
-    // Close binary stream packet
-    static BinaryPacket StreamInfo()
-    {
-        // Unfortunately marlin has some bug or whatever, it at least 1 byte of payload to close the file
-        return BinaryPacket(META_SYNC, nullptr, 0, SyncNumber);
-    }
-
-    // Abort file writing
-    static BinaryPacket FileAbort()
-    {
-        // Unfortunately marlin has some bug or whatever, it at least 1 byte of payload to close the file
-        return BinaryPacket((uint8_t)Protocol::FILE_TRANSFER | (uint8_t)FileTransfer::ABORT, nullptr, 0, SyncNumber);
-    }
-
-    // Close opened file
-    static BinaryPacket FileClose()
-    {
-        // Unfortunately marlin has some bug or whatever, it at least 1 byte of payload to close the file
-        return BinaryPacket(META_FILECLOSE, nullptr, 0, SyncNumber);
-    }
-
-    // Open file for writing
-    static BinaryPacket FileOpen(const char* filename)
-    {
-        static uint8_t buffer[MAX_DATA_SIZE];
-        buffer[0] = 0; // no dummy
-        buffer[1] = 0; // no compression
-
-        // 2 bytes for dummy and compression, 1 byte for null terminator
-        constexpr auto MAX_FILE_LEN = MAX_DATA_SIZE - 3;
-
-        // copy filename
-        auto filename_len = strlen(filename);
-        if (filename_len > MAX_FILE_LEN)
-        {
-            esp3d_log_e("FileOpen Binary packet failure! Filename: (%s) is too big! (max %d, got %d). Will be truncated!",
-                filename, MAX_FILE_LEN, filename_len);
-
-            filename_len = MAX_FILE_LEN;
-        }
-        memcpy(&buffer[2], filename, filename_len);
-
-        // set null terminator
-        const auto buffer_len = 2 + filename_len + 1; // 2 bytes for dummy and compression, 1 byte for null terminator
-        buffer[buffer_len - 1] = 0; // null terminator
-
-        return BinaryPacket(META_FILEOPEN, buffer, buffer_len, SyncNumber);
-    }
-
-    // Write data to file
-    static BinaryPacket FileWrite(const uint8_t* data, size_t len)
-    {
-        return BinaryPacket(META_FILEWRITE, data, len, SyncNumber);
-    }
-
-    /** Full size of packet - how much bytes in `data` has to be sent to serial */
-    inline uint16_t Size() const
-    {
-        // const headere size + data size + checksum
-        return sizeof(header) + header.size + sizeof(uint16_t);
-    }
-
-    /** Is special type of packet that doesn't affect the packet sequeunce */
-    inline bool IsSync() const { return header.meta == META_SYNC; }
-
-    /**
-     *  Send own data to printer
-     *
-     * @param received - if set, here will be placed output read from serial
-     * @param specific_response - if you expect something but `okN` - specify it here
-     * @param wait_ms - for how long in ms should be serial output read, if 0 will not wait anything
-     */
-    bool Send(String* received = nullptr, const char* specific_response = nullptr, uint32_t wait_ms = 1000) const
-    {
-        auto sent = send_serial(std::make_tuple(data, Size()));
-        if (sent <= 0)
-        {
-            if (received != nullptr)
-            {
-                *received = "FATAL: Serial write failure!";
-            }
-            return false;
-        }
-
-        const bool IsPartofSequence = !IsSync();
-        if (IsPartofSequence)
-        {
-            SyncNumber++;
-        }
-
-        if (wait_ms > 0)
-        {
-            // Wait printer to process the packet
-            if (specific_response != nullptr)
-            {
-                // wait for specific response
-                if (!wait_serial_response(specific_response, received, wait_ms))
-                {
-                    return false;
-                }
-            }
-            else
-            {
-                char wait_response[8];
-                snprintf(wait_response, sizeof(wait_response), "ok%u", header.sync);
-
-                // waiting for specific `ok123` string
-                if (!wait_serial_response(wait_response, received, wait_ms))
-                {
-                    return false;
-                }
-            }
-        }
-
+      }
+      const char c = static_cast<char>(_rx[_rx_pos++]);
+      if (c == '\n') {
+        _line[_len] = 0;
+        _len = 0;
         return true;
+      }
+      if (c == '\r' || c == 0) {
+        continue;
+      }
+      if (_len < sizeof(_line) - 1) {
+        _line[_len++] = c;
+      }
     }
+  }
 
-    /**
-     * Data buffer - consist from header, data, last checksum
-     */
-    uint8_t data[MAX_PACKET_SIZE];
+  const char* line() const { return _line; }
 
-    /** Global sequence number */
-    static uint32_t SyncNumber;
+ private:
+  uint8_t _rx[128];
+  size_t _rx_len = 0;
+  size_t _rx_pos = 0;
+  char _line[160];
+  size_t _len = 0;
 };
 
-/** Each sent packet must have consecutive number */
-uint32_t BinaryPacket::SyncNumber = 0;
-
-/** Buffer for snprintf output */
-char UploadProgress::buffer[512] = {0};
-
-/** Expected file size with (will be written with \r\n) */
-static int expected_size = 0;
-
-/** Number of bytes physically transferred over serial to the printer */
-static uint32_t uploaded_size = 0;
-
-/** Printer has to be switched to ASCII mode at the end. Otherwise it will just hang forever. */
-static bool IsPriterInBinaryMode = false;
-
-/** During upload this bool flag is set and checked in parallel task */
-static bool has_any_filewrite_error = false;
-
-/** Upload validation task handle. Task is working only during file transfer, but remains alived until transfer in binary mode */
-static TaskHandle_t validation_task_handle = NULL;
-
-/** Asynchrous task to check for file transmission errors (wrong response from printer) */
-static void upload_validation_task(void* arg);
-
-/** Consume all data received by serial service */
-inline void clear_rx_blocking(int delay = pdMS_TO_TICKS(50))
-{
-    // clear all late confirmations
-    while (SerialService.available() > 0)
-    {
-        uint8_t buffer[64];
-        SerialService.readBytes(buffer, sizeof(buffer));
-        vTaskDelay(delay);
+// Calls on_line(line) for each received line until it returns non zero.
+// Returns that value (> 0 success, < 0 failure), or 0 on timeout.
+// With restart_on_line, the timeout restarts on every line (long listings),
+// bounded by max_ms.
+template <typename OnLine>
+int wait_lines(LineReader& reader, OnLine&& on_line, uint32_t timeout_ms,
+               bool restart_on_line = false, uint32_t max_ms = 60000) {
+  const uint32_t begin = millis();
+  uint32_t start = begin;
+  for (;;) {
+    while (reader.poll()) {
+      const int result = on_line(reader.line());
+      if (result != 0) {
+        return result;
+      }
+      if (restart_on_line) {
+        start = millis();
+      }
     }
+    const uint32_t now = millis();
+    if (now - start >= timeout_ms || now - begin >= max_ms) {
+      return 0;
+    }
+    if (!printer_connected()) {
+      return -1;
+    }
+    vTaskDelay(1);
+  }
 }
 
-/**
- *  In order to not try create messages from printer `ok` reponses - we mute usb service
- * However the .readBytes() method will still work, so we can read printer responses if we need it.
- */
-inline void mute_usb_serial_service(bool mute)
-{
-#if defined(USB_SERIAL_FEATURE)
-    SerialService.mute(mute);
-#endif
+// ---------------------------------------------------------------------------
+// Binary packet
+// ---------------------------------------------------------------------------
+
+uint16_t fletcher16(uint16_t checksum, uint8_t value) {
+  const uint16_t low = ((checksum & 0xFF) + value) % 255;
+  return ((((checksum >> 8) + low) % 255) << 8) | low;
 }
 
-/** Wrapper helper for reading response and validate task */
-inline bool create_upload_validation_task()
-{
-    if (validation_task_handle == NULL)
-    {
-        xTaskCreate(&upload_validation_task, "Upld Check", 2048, nullptr, tskIDLE_PRIORITY, &validation_task_handle);
+struct Packet {
+  uint8_t data[kPacketSize];
+  uint16_t size = 0;  // bytes to send
+
+  // token(2) sync(1) meta(1) length(2) header checksum(2) [payload checksum(2)]
+  // Marlin reads no payload checksum for an empty packet: sending one would
+  // leave 2 stray bytes, which after a stream CLOSE prefix the next G-code.
+  void build(uint8_t meta, uint8_t sync, const uint8_t* payload, uint16_t len) {
+    if (len > kMaxPayload) {
+      len = kMaxPayload;
     }
-
-    if (validation_task_handle != NULL)
-    {
-        vTaskSuspend(validation_task_handle);
+    data[0] = 0xAD;  // token 0xB5AD, little endian
+    data[1] = 0xB5;
+    data[2] = sync;
+    data[3] = meta;
+    data[4] = len & 0xFF;
+    data[5] = len >> 8;
+    uint16_t checksum = 0;
+    for (uint8_t i = 2; i < 6; i++) {
+      checksum = fletcher16(checksum, data[i]);
     }
-
-    return validation_task_handle != NULL;
-}
-
-/**
- *  Sends special binary packet to printer to get current sync number - will be stored in BinaryPacket::SyncNumber
- * @return true if sync number was updated, false otherwise
- */
-inline bool update_printer_sync_number()
-{
-    if (!IsPriterInBinaryMode)
-    {
-        esp3d_log_e("Can't update sync number. Printer is not in binary mode!");
-        return false;
+    data[6] = checksum & 0xFF;
+    data[7] = checksum >> 8;
+    if (len == 0) {
+      size = kHeaderSize;
+      return;
     }
-
-    // Check current state of printer, awainting response like: ss5,96,0.1.0
-    // Where ss5 - is a current sync packet number
-    // 96 - is a maximum packet size
-    // 0.1.0 - is a protocol version
-    auto info_packet = BinaryPacket::StreamInfo();
-    if (!info_packet.Send(nullptr, nullptr, 0))
-    {
-        esp3d_log_e("Can't sent binary info packet. Serial write failure");
-        return false;
+    // the packet checksum continues over the header checksum bytes
+    checksum = fletcher16(checksum, data[6]);
+    checksum = fletcher16(checksum, data[7]);
+    for (uint16_t i = 0; i < len; i++) {
+      data[kHeaderSize + i] = payload[i];
+      checksum = fletcher16(checksum, payload[i]);
     }
+    data[kHeaderSize + len] = checksum & 0xFF;
+    data[kHeaderSize + len + 1] = checksum >> 8;
+    size = kHeaderSize + len + kFooterSize;
+  }
+};
 
-    String info;
-    wait_serial_response(nullptr, &info);
-    info.trim();
+// ---------------------------------------------------------------------------
+// 8.3 file names
+// ---------------------------------------------------------------------------
 
-    // Find line that starts with `ss` and take it as a valid response (search from the end)
-    auto lastLine = info.lastIndexOf('\n');
-    while (lastLine >= 0)
-    {
-        auto line = info.substring(lastLine + 1);
-
-        if (line.length() > 3 && line.startsWith("ss"))
-        {
-            info = line;
-            break;
-        }
-
-        info = info.substring(0, lastLine);
-        lastLine = info.lastIndexOf('\n');
-    }
-
-    if (info.length() <= 3)
-    {
-        esp3d_log_e("Can't get printer info. Response is wrong length. Expected at least 3, got: %d", info.length());
-        return false;
-    }
-
-    if (!info.startsWith("ss"))
-    {
-        esp3d_log_e("Invalid printer info response, it should start with 'ss'. Response: '%s'", info.c_str());
-        return false;
-    }
-
-    BinaryPacket::SyncNumber = info.substring(2, info.indexOf(',')).toInt();
-    return true;
-}
-
-/**
- * Swicth back printer into ASCII mode.
- * If this function fail - printer will be no more repsonsive to anything,
- * and has to be physycally rebooted.
- */
-inline bool swicth_back_ascii_mode()
-{
-    if (IsPriterInBinaryMode)
-    {
-        // Stream close packet requires correct sync number
-        if (!update_printer_sync_number())
-        {
-            m28_log("Failed to update printer sync number. Switch to ASCII mode most likely fails!");
-        }
-
-        String response;
-        auto packet = BinaryPacket::StreamClose();
-        if (!packet.Send(&response, nullptr))
-        {
-            esp3d_log_e("Printer didn't respond correctly to switching back to ASCII mode. Response: '%s'", response.c_str());
-            return false;
-        }
-
-        m28_log("Successfully switched back to ASCII mode.");
-        IsPriterInBinaryMode = false;
-    }
-
-    return !IsPriterInBinaryMode;
-}
-
-/**
- *  Decomposed logic. Upload preparation:
- * - Reset all statistics
- * - Set printer into binary mode with `M28 B1` command
- * - Synchronize with printer's `sync` number
- * - Open file for writing with binary packet
- */
-inline bool initialize_upload(const HTTPUpload &upload, WEBSERVER* webserver)
-{
-    expected_size = 0;
-    uploaded_size = 0;
-
-    String filename = upload.filename;
-    String sfilename = filename + "S";
-
-    // No / in filename
-    if (filename[0] == '/')
-    {
-        filename.remove(0, 1);
-    }
-
-    uint32_t await_upload_size = 0;
-    if (webserver->hasArg(sfilename))
-    {
-        await_upload_size = webserver->arg(sfilename).toInt();
-    }
-    else if (webserver->hasHeader("Content-Length"))
-    {
-        await_upload_size = webserver->header("Content-Length").toInt();
-    }
-
-    m28_log("Starting upload with M28 B1 command. File: %s (%d bytes)", filename.c_str(), await_upload_size);
-    g_UploadProgress.init(filename, await_upload_size);
-
-    // Starting transfer in binary mode
-    auto written = send_serial("M28 B1 ", filename, SERIAL_NEWLINE);
-    if (written <= 0)
-    {
-        esp3d_log_e("Can't sent M28 command. Serial write failure");
-        return false;
-    }
-    SerialService.flush();
-
-    String response;
-    if (!wait_serial_response("Switching to Binary Protocol", &response))
-    {
-        esp3d_log_e("Printer didn't respond correctly to M28 command. Response: '%s'", response.c_str());
-        return false;
-    }
-
-    IsPriterInBinaryMode = true;
-    if (!update_printer_sync_number())
-    {
-        return false;
-    }
-
-    String fileopen_response;
-    auto file_open = BinaryPacket::FileOpen(filename.c_str());
-    if (!file_open.Send(&fileopen_response, "Writing to file"))
-    {
-        esp3d_log_e("FileOpen binary packet didn't processed correctly. File write didn't start. Response was: '%s'",
-            fileopen_response.c_str());
-        return false;
-    }
-
-    // Before creating task make sure nothing is left for receive
-    clear_rx_blocking();
-
-    if (!create_upload_validation_task())
-    {
-        esp3d_log_e("Cannot create upload validation task! Upload will be aborted!");
-        return false;
-    }
-
-    has_any_filewrite_error = false;
-
-    m28_log("File opened. Starting upload transmission from sync number: %d", BinaryPacket::SyncNumber);
-    return true;
-}
-
-/**
- *  Decomposed logic. Upload processing:
- * - Sends file content to printer
- * - Update send statistics (calculate speed, throttle if necessary)
- */
-inline bool process_upload(const HTTPUpload &upload)
-{
-    if (validation_task_handle == NULL)
-    {
-        esp3d_log_e("Can't upload file content. Validation task not running!");
-        return false;
-    }
-
-    if (!IsPriterInBinaryMode)
-    {
-        esp3d_log_e("Can't upload file content. Printer is not in binary mode!");
-        return false;
-    }
-
-    // Use later as instant upload speed calculation
-    auto upload_start_time = millis();
-
-    const uint8_t *file = upload.buf;
-    const size_t size = upload.currentSize;
-
-    vTaskResume(validation_task_handle);
-
-    uint16_t block_size = 0;
-    for(size_t i = 0; i < size && !has_any_filewrite_error; i += block_size)
-    {
-        vTaskDelay(1);
-
-        block_size = (uint16_t)min(size - i, (size_t)BinaryPacket::MAX_DATA_SIZE);
-
-        // We're sending data to printer without blocking checks for each packet
-        // The parallel task will do this constantly in background loop
-        auto packet = BinaryPacket::FileWrite(&file[i], block_size);
-        if (!packet.Send(nullptr, nullptr, 0))
-        {
-            esp3d_log_e("FileWrite Packet #%d wasn't sent! Serial transmission failure!", BinaryPacket::SyncNumber);
-            has_any_filewrite_error = true;
-            break;
-        }
-        expected_size += block_size;
-        uploaded_size += packet.Size();
-    }
-
-    // No need to update throttling or statistics - transfer is failed, just return, validation task will suspend self
-    if (has_any_filewrite_error)
-    {
-        return false;
-    }
-
-    // if `has_any_filewrite_error` is true - task will suspend self gracefully
-    vTaskSuspend(validation_task_handle);
-
-    if constexpr (UPLOAD_THROTTLING_ENABLED)
-    {
-        // Maximum real CDC communication speed is 480Kbit/s;
-        // Throttling is necessary, otherwise data will be just lost
-        // The problem is: the correct way is ask from receiver side to delay,
-        // but *CURRENT* UART implementation doesn't support this (CTS/RTS unavalable)
-        constexpr auto maxspeed = (UPLOAD_THROTTLING_MAX_SPEED / 8);
-
-        const auto real_upload_time_ms = millis() - upload_start_time;
-        auto instant_speed = real_upload_time_ms > 0 ? (upload.currentSize * 1000) / real_upload_time_ms : 0;
-
-        if (instant_speed > maxspeed)
-        {
-            auto max_allowed_bytes = (real_upload_time_ms * maxspeed) / 1000;
-            auto overflow_bytes = upload.currentSize - max_allowed_bytes;
-
-            static uint32_t cumulative_delay = 0;
-
-            auto instant_delay_ms = cumulative_delay + max(1, (int)(1000 * overflow_bytes / maxspeed));
-            if (instant_delay_ms >= 5)
-            {
-                cumulative_delay = 0;
-
-                m28_log("Upload speed: (%d KB/s) is over the threshold: (%d KB/s). Initiate throttling! Delay: %d ms",
-                     instant_speed / 1024, maxspeed / 1024, instant_delay_ms);
-
-                ESP3DHal::wait(instant_delay_ms);
-            }
-            else
-            {
-                cumulative_delay += instant_delay_ms;
-            }
-        }
-    }
-
-    const auto throttled_upload_time = millis() - upload_start_time;
-    g_UploadProgress.update(upload.currentSize, throttled_upload_time);
-
-    return true;
-}
-
-/**
- *  Decomposed logic. Upload finalization on success of failrue
- * - Close file on printer
- * - Switch printer back to ASCII mode
- * - Finalize upload statistics
- */
-inline bool finalize_upload(const HTTPUpload &upload, String& error)
-{
-    clear_rx_blocking();
-
-    // finalization may be called in case of abortion due to out of order packets - need to resync again
-    if (!update_printer_sync_number())
-    {
-        m28_log("finalize_upload can't update sync number! Most likely file close command will fail!");
-    }
-
-    // Close file on printer
-    String file_close_response;
-    auto file_close = BinaryPacket::FileClose();
-    if (!file_close.Send(&file_close_response, "PFT:success", 3000))
-    {
-        error = "FileClose binary packet failure: Reponse: '" + file_close_response + "'";
-        return false;
-    }
-
-    // Switch back to ASCII mode
-    if (!swicth_back_ascii_mode())
-    {
-        error = "FATAL: Can't switch back to ASCII mode. Printer MUST be rebooted!";
-        return false;
-    }
-
-    // ReInit SD (required after binary mode)
-    if (!send_serial("M21" SERIAL_NEWLINE))
-    {
-        error = "FATAL: Can't send M21 command to initialize SD card! Gerenal serial write failure!";
-        return false;
-    }
-
-    String init_sd_response;
-    if (!wait_serial_response("SD card ok", &init_sd_response))
-    {
-        error = "SD card was not initialized! Response: '" + init_sd_response + "'";
-        return false;
-    }
-
-    return true;
-}
-
-/**
- *  Post upload checks:
- * - ask printer about files in its SD (M20)
- * - find uploaded file by name and check if size is correct
- */
-inline bool check_file_size(const int expected, const String& filename)
-{
-    m28_log("Validate file size on SD card. Expected: %u bytes", expected);
-
-    if (!send_serial("M20" SERIAL_NEWLINE))
-    {
-        esp3d_log_e("Check file size failed! Writing to serial failed!");
-        return false;
-    }
-    SerialService.flush();
-
-    String list_files_response;
-    if (!wait_serial_response("End file list", &list_files_response))
-    {
-        esp3d_log_e("M20 List files command failed! Cannot detect if %s file exists!. Response was: '%s'",
-            filename.c_str(), list_files_response.c_str());
-        return false;
-    }
-
-    auto line_start = 0;
-    auto line_end = list_files_response.indexOf("\n", line_start);
-
-    auto filename_upper = filename;
-    filename_upper.toUpperCase();
-    auto filename_8d3 = filename_upper.substring(0, 5) + "~1.";
-
-    while (line_end >= 0 && line_end < (int)list_files_response.length())
-    {
-        auto line = list_files_response.substring(line_start, line_end);
-        line.trim();
-        line.toUpperCase();
-
-        // Example of line:
-        // FAT16/32: MYFILE.GCO; Size: 14129
-        //
-        // MYFILE.GCO 14129
-        // OTHER~1.GCO 5489
-
-        if (line.indexOf(filename_upper) >= 0 || line.indexOf(filename_8d3) >= 0)
-        {
-            auto filesize_starts = line.lastIndexOf(" ") + 1; // +1 and thus we have `> 0` and not `>= 0`
-            if (filesize_starts > 0 && filesize_starts < (int)line.length())
-            {
-                auto filesize_str = line.substring(filesize_starts); //Will be: 14129
-                auto filesize = filesize_str.toInt();
-
-                if (filesize == expected)
-                {
-                    m28_log("File check complete! File size on SD (%u Bytes) match expected size: %u", filesize, expected_size);
-                    return true;
-                }
-
-                esp3d_log_e("M20 List files command failed! Files size doesn't match! Expected: %d, SD Size:%d ('%s'). Parsed from line: '%s' ",
-                    expected, filesize, filesize_str.c_str(), line.c_str());
-                return false;
-            }
-            else
-            {
-                esp3d_log_e("M20 List files command failed! Cannot parse file size from line: %s!", line.c_str());
-                return false;
-            }
-        }
-
-        line_start = line_end + 1;
-        if (line_start >= (int)list_files_response.length())
-        {
-            break;
-        }
-
-        line_end = list_files_response.indexOf("\n", line_start);
-    }
-
-    esp3d_log_e("M20 List files command failed! Cannot find file: %s (%s) in response:" SERIAL_NEWLINE "%s",
-        filename_upper.c_str(), filename_8d3.c_str(), list_files_response.c_str());
+// Marlin without LONG_FILENAME_WRITE_SUPPORT only creates strict 8.3 names
+bool is_dos_char(char c) {
+  if (c <= 0x20 || c >= 0x7F) {
     return false;
+  }
+  return strchr("|<>^+=?/[];,*\"\\.:", c) == nullptr;
 }
 
-/**
- * Delete uploaded file from printer's SD card
- */
-inline bool delete_uploaded_file(const String& filename)
-{
-    m28_log("Deleting file: '%s' size on SD card", filename.c_str());
-
-    if (!send_serial("M30 /", filename, SERIAL_NEWLINE))
-    {
-        esp3d_log_e("M30 Delete file command failed! Writing to serial failed!");
-        return false;
+String dos_part(const String& text, size_t max_len) {
+  String result;
+  for (size_t i = 0; i < text.length() && result.length() < max_len; i++) {
+    char c = text[i];
+    if (c >= 'a' && c <= 'z') {
+      c -= 'a' - 'A';
     }
-
-    String response;
-    if (!wait_serial_response("File deleted:", &response))
-    {
-        esp3d_log_e("M30 Delete file command failed! Cannot delete file: '%s'!. Response was: '%s'",
-            filename.c_str(), response.c_str());
-        return false;
-    }
-
-    return true;
+    result += is_dos_char(c) ? c : '_';
+  }
+  return result;
 }
 
-/**
- *  When upload is failed (printer response has some abnormalities) in the middle of transmission - abort it.
- * - Send file close packet
- * - Switch printer back to ASCII mode
- * - Delete uploaded file from printer's SD card
- *
- * @return error message if something went wrong, empty string otherwise
- */
-inline String abort_upload(const HTTPUpload &upload)
-{
-    String error;
-    if (finalize_upload(upload, error))
-    {
-        if (!delete_uploaded_file(upload.filename))
-        {
-            error = "Can't delete uploaded file: " + upload.filename + ". Probably it doesn't fits the 8 dot 3 format.";
+struct SdEntry {
+  String path;  // as listed by M20, without leading '/'
+  uint32_t size;
+};
+
+// ---------------------------------------------------------------------------
+// Upload session
+// ---------------------------------------------------------------------------
+
+class M28Session {
+ public:
+  bool begin(const String& requested, String& error);
+  bool write(const uint8_t* data, size_t len, String& error);
+  bool finish(String& error, String& warning);
+  void abort();
+
+  bool active() const { return _active; }
+  const String& stored_path() const { return _path; }
+
+ private:
+  void reset_state();
+
+  // ASCII mode
+  void drain(uint32_t quiet_ms, uint32_t max_ms);
+  template <typename OnLine>
+  bool command(const String& cmd, uint32_t timeout_ms, OnLine&& on_line);
+  bool command(const String& cmd, uint32_t timeout_ms) {
+    return command(cmd, timeout_ms, [](const char*) {});
+  }
+  bool mount_sd(String& error);
+  bool list_sd(std::vector<SdEntry>& entries, String& error);
+  bool resolve_target(const String& requested, String& error);
+
+  // Binary mode
+  void on_binary_line(const char* line);
+  void on_ack(uint8_t sync);
+  void on_resend_request(uint8_t sync);
+  bool service(String& error);
+  void send_slot(uint8_t sync);
+  bool queue_packet(uint8_t meta, const uint8_t* payload, uint16_t len,
+                    String& error);
+  bool wait_acked(String& error);
+  bool file_command(uint8_t meta, const uint8_t* payload, uint16_t len,
+                    String& pft, String& error);
+  bool query_sync(uint32_t timeout_ms, String& error);
+  bool close_stream(String& error);
+  void recover_stale_binary_session();
+  void report_progress(bool final);
+
+  LineReader _reader;
+
+  // sliding window: packets [_base, _next) are sent, not yet acknowledged
+  Packet _window[kWindow];
+  uint8_t _base = 0;
+  uint8_t _next = 0;
+  uint8_t _resend_from = 0;
+  bool _resend_pending = false;
+  uint8_t _resend_rounds = 0;
+  uint32_t _last_progress_ms = 0;
+  uint16_t _payload = kMaxPayload;
+
+  bool _expect_pft = false;
+  bool _pft_seen = false;
+  String _pft;
+  bool _ss_seen = false;
+  uint8_t _ss_sync = 0;
+  int _ss_buffer = 0;
+  String _fatal;
+
+  bool _active = false;
+  bool _binary = false;       // printer is in binary mode
+  bool _used_binary = false;  // binary CLOSE/ABORT unmount the SD card
+  bool _open_sent = false;
+  bool _file_open = false;
+  String _path;  // target on the printer SD, e.g. "BENCHY~1.GCO"
+  uint32_t _bytes = 0;
+  uint32_t _started_ms = 0;
+  uint32_t _last_report_ms = 0;
+};
+
+void M28Session::reset_state() {
+  _reader.reset();
+  _base = _next = _resend_from = 0;
+  _resend_pending = false;
+  _resend_rounds = 0;
+  _last_progress_ms = 0;
+  _payload = kMaxPayload;
+  _expect_pft = _pft_seen = _ss_seen = false;
+  _pft = "";
+  _fatal = "";
+  _active = _binary = _used_binary = _open_sent = _file_open = false;
+  _path = "";
+  _bytes = 0;
+}
+
+void M28Session::drain(uint32_t quiet_ms, uint32_t max_ms) {
+  wait_lines(
+      _reader,
+      [](const char* line) {
+        if (line[0]) {
+          m28_log("printer: %s", line);
         }
-    }
-    return error;
+        return 0;
+      },
+      quiet_ms, true, max_ms);
 }
+
+template <typename OnLine>
+bool M28Session::command(const String& cmd, uint32_t timeout_ms,
+                         OnLine&& on_line) {
+  if (!serial_write(cmd)) {
+    return false;
+  }
+  return wait_lines(
+             _reader,
+             [&](const char* line) {
+               if (is_ascii_ok(line)) {
+                 return 1;
+               }
+               on_line(line);
+               return 0;
+             },
+             timeout_ms, true, 60000) > 0;
+}
+
+bool M28Session::mount_sd(String& error) {
+  bool card_ok = false;
+  command("M21\n", 5000, [&](const char* line) {
+    if (strstr(line, "SD card ok")) {
+      card_ok = true;
+    }
+  });
+  if (!card_ok) {
+    error = "Printer SD card could not be mounted (M21)";
+  }
+  return card_ok;
+}
+
+bool M28Session::list_sd(std::vector<SdEntry>& entries, String& error) {
+  if (!mount_sd(error)) {
+    return false;
+  }
+  bool listing = false;
+  bool no_media = false;
+  if (!serial_write(String("M20\n"))) {
+    error = "Serial write failed";
+    return false;
+  }
+  const int result = wait_lines(
+      _reader,
+      [&](const char* line) {
+        if (!listing) {
+          if (strstr(line, "Begin file list")) {
+            listing = true;
+          } else if (strstr(line, "No media")) {
+            no_media = true;
+            return -1;
+          }
+          return 0;
+        }
+        if (strstr(line, "End file list")) {
+          return 1;
+        }
+        // "NAME.GCO 1234" or "/DIR/NAME.GCO 1234"
+        const char* space = strchr(line, ' ');
+        if (space && entries.size() < 2000) {
+          String path = String(line).substring(0, space - line);
+          while (path.startsWith("/")) {
+            path.remove(0, 1);
+          }
+          entries.push_back({path, (uint32_t)strtoul(space + 1, nullptr, 10)});
+        }
+        return 0;
+      },
+      kCommandTimeoutMs, true, 60000);
+  // the "ok" of M20
+  wait_lines(
+      _reader, [](const char* line) { return is_ascii_ok(line) ? 1 : 0; },
+      500);
+  if (result <= 0) {
+    error = no_media ? "Printer reports no SD card"
+                     : "Could not list the printer SD card (M20)";
+    return false;
+  }
+  return true;
+}
+
+// Maps the requested name to a strict 8.3 name the printer can create:
+//   "test.gcode"            -> "TEST.GCO"
+//   "Benchy PLA 0.2.gcode"  -> "BENCHY~1.GCO" (first free ~N on the card)
+bool M28Session::resolve_target(const String& requested, String& error) {
+  String request = requested;
+  request.trim();
+  while (request.startsWith("/")) {
+    request.remove(0, 1);
+  }
+  const int slash = request.lastIndexOf('/');
+  String dir = slash >= 0 ? request.substring(0, slash + 1) : "";
+  dir.toUpperCase();
+  const String base = slash >= 0 ? request.substring(slash + 1) : request;
+  const int dot = base.lastIndexOf('.');
+  String stem = dos_part(dot >= 0 ? base.substring(0, dot) : base, 64);
+  const String ext = dot >= 0 ? dos_part(base.substring(dot + 1), 3) : "";
+  if (stem.isEmpty()) {
+    stem = "FILE";
+  }
+  const String suffix = ext.isEmpty() ? "" : "." + ext;
+
+  if (stem.length() <= 8) {
+    _path = dir + stem + suffix;
+  } else {
+    std::vector<SdEntry> entries;
+    if (!list_sd(entries, error)) {
+      return false;
+    }
+    _path = "";
+    for (int i = 1; i <= 99 && _path.isEmpty(); i++) {
+      const String tail = "~" + String(i);
+      const String candidate =
+          dir + stem.substring(0, 8 - tail.length()) + tail + suffix;
+      bool exists = false;
+      for (const auto& entry : entries) {
+        if (entry.path.equalsIgnoreCase(candidate)) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        _path = candidate;
+      }
+    }
+    if (_path.isEmpty()) {
+      error = "No free 8.3 name left for " + base;
+      return false;
+    }
+  }
+  // FileOpen payload: dummy(1) + compression(1) + path + '\0'
+  if (_path.length() + 3 > _payload) {
+    error = "File path too long for the printer: " + _path;
+    return false;
+  }
+  m28_log("Upload '%s' as '%s'", requested.c_str(), _path.c_str());
+  return true;
+}
+
+void M28Session::on_binary_line(const char* line) {
+  int number;
+  if ((number = number_after(line, "ok")) >= 0) {
+    on_ack(static_cast<uint8_t>(number));
+  } else if ((number = number_after(line, "rs")) >= 0) {
+    on_resend_request(static_cast<uint8_t>(number));
+  } else if ((number = number_after(line, "ss")) >= 0) {
+    // "ss<sync>,<buffer size>,<version>"
+    _ss_seen = true;
+    _ss_sync = static_cast<uint8_t>(number);
+    const char* comma = strchr(line, ',');
+    _ss_buffer = comma ? atoi(comma + 1) : 0;
+  } else if (starts_with(line, "PFT:")) {
+    if (_expect_pft) {
+      _pft = line + 4;
+      _pft_seen = true;
+    } else {
+      // e.g. "PFT:ioerror" when the SD write failed
+      _fatal = String("Printer reported '") + line + "'";
+    }
+  } else if (number_after(line, "fe") >= 0) {
+    _fatal = "Printer reported a fatal transfer error";
+  } else if (line[0]) {
+    m28_log("printer: %s", line);
+  }
+}
+
+// "ok<n>": packets up to n are written (Marlin processes them in order)
+void M28Session::on_ack(uint8_t sync) {
+  const uint8_t in_flight = _next - _base;
+  if (static_cast<uint8_t>(sync - _base) >= in_flight) {
+    return;  // duplicate or unrelated
+  }
+  _base = sync + 1;
+  _last_progress_ms = millis();
+  _resend_rounds = 0;
+  if (_resend_pending) {
+    if (static_cast<uint8_t>(_resend_from - _base) >
+        static_cast<uint8_t>(_next - _base)) {
+      _resend_from = _base;  // already acknowledged, skip
+    }
+    _resend_pending = _resend_from != _next;
+  }
+}
+
+// "rs<n>": the printer expects packet n next, it drops later packets until
+// then, so resend everything from n (go-back-N).
+void M28Session::on_resend_request(uint8_t sync) {
+  const uint8_t in_flight = _next - _base;
+  if (static_cast<uint8_t>(sync - _base) > in_flight) {
+    return;  // outside of the window
+  }
+  if (++_resend_rounds > kMaxResendRounds) {
+    _fatal = "Too many resend requests from the printer";
+    return;
+  }
+  m28_log("Printer requested resend from packet %u", (unsigned)sync);
+  _base = sync;
+  _resend_from = sync;
+  _resend_pending = sync != _next;
+  _last_progress_ms = millis();
+}
+
+void M28Session::send_slot(uint8_t sync) {
+  const Packet& packet = _window[sync & (kWindow - 1)];
+  if (!serial_write(packet.data, packet.size)) {
+    // resent after an ack timeout
+    m28_log("Serial write failed for packet %u", (unsigned)sync);
+  }
+}
+
+// Processes printer responses, resends and ack timeouts
+bool M28Session::service(String& error) {
+  while (_reader.poll()) {
+    on_binary_line(_reader.line());
+  }
+  if (!_fatal.isEmpty()) {
+    error = _fatal;
+    return false;
+  }
+  if (!printer_connected()) {
+    error = "Printer disconnected";
+    return false;
+  }
+  while (_resend_pending) {
+    send_slot(_resend_from++);
+    _resend_pending = _resend_from != _next;
+  }
+  if (_next != _base && millis() - _last_progress_ms > kAckTimeoutMs) {
+    if (++_resend_rounds > kMaxResendRounds) {
+      error = "Printer stopped acknowledging packets";
+      return false;
+    }
+    // Resend only the oldest packet: if the printer is just slow, the rest is
+    // still in its RX buffer. It answers "ok<n>" again for a duplicate, or
+    // "rs<n>", which resends the window.
+    m28_log("No ack for packet %u, resending it", (unsigned)_base);
+    send_slot(_base);
+    _last_progress_ms = millis();
+  }
+  return true;
+}
+
+bool M28Session::queue_packet(uint8_t meta, const uint8_t* payload,
+                              uint16_t len, String& error) {
+  while (static_cast<uint8_t>(_next - _base) >= kWindow) {
+    if (!service(error)) {
+      return false;
+    }
+    vTaskDelay(1);
+  }
+  _window[_next & (kWindow - 1)].build(meta, _next, payload, len);
+  if (_next == _base) {
+    _last_progress_ms = millis();
+  }
+  const uint8_t sync = _next++;
+  if (!_resend_pending) {
+    send_slot(sync);  // otherwise it goes out with the pending resend
+  }
+  return service(error);
+}
+
+bool M28Session::wait_acked(String& error) {
+  while (_next != _base) {
+    if (!service(error)) {
+      return false;
+    }
+    vTaskDelay(1);
+  }
+  return true;
+}
+
+// Sends a file command and waits for its "PFT:<result>" answer
+bool M28Session::file_command(uint8_t meta, const uint8_t* payload,
+                              uint16_t len, String& pft, String& error) {
+  _expect_pft = true;
+  _pft_seen = false;
+  _pft = "";
+  bool ok = queue_packet(meta, payload, len, error) && wait_acked(error);
+  const uint32_t start = millis();
+  while (ok && !_pft_seen) {
+    if (millis() - start > kFileOpTimeoutMs) {
+      error = "No answer from the printer";
+      ok = false;
+    } else if (!service(error)) {
+      ok = false;
+    } else {
+      vTaskDelay(1);
+    }
+  }
+  _expect_pft = false;
+  pft = _pft;
+  return ok;
+}
+
+// SYNC is answered in any stream state: "ss<expected sync>,..."
+bool M28Session::query_sync(uint32_t timeout_ms, String& error) {
+  _ss_seen = false;
+  Packet packet;
+  packet.build(kMetaSync, 0, nullptr, 0);
+  if (!serial_write(packet.data, packet.size)) {
+    error = "Serial write failed";
+    return false;
+  }
+  const uint32_t start = millis();
+  while (!_ss_seen) {
+    while (_reader.poll() && !_ss_seen) {
+      on_binary_line(_reader.line());
+    }
+    if (_ss_seen) {
+      break;
+    }
+    if (millis() - start > timeout_ms || !printer_connected()) {
+      error = "No answer to the binary SYNC request";
+      return false;
+    }
+    vTaskDelay(1);
+  }
+  _base = _next = _resend_from = _ss_sync;
+  _resend_pending = false;
+  _resend_rounds = 0;
+  _fatal = "";
+  if (_ss_buffer > 0 && _ss_buffer < kMaxPayload) {
+    _payload = _ss_buffer;
+  }
+  return true;
+}
+
+bool M28Session::close_stream(String& error) {
+  if (!queue_packet(kMetaStreamClose, nullptr, 0, error) ||
+      !wait_acked(error)) {
+    return false;
+  }
+  _binary = false;
+  return true;
+}
+
+// The printer may still be in binary mode, e.g. if the ESP restarted during a
+// transfer. In ASCII mode the SYNC probe is a harmless unknown command.
+void M28Session::recover_stale_binary_session() {
+  String error;
+  if (!query_sync(400, error)) {
+    return;
+  }
+  m28_log("Printer was left in binary mode, closing the stale session");
+  _binary = _used_binary = true;
+  String pft;
+  // "PFT:invalid" when no file is open: fine either way
+  file_command(kMetaFileClose, nullptr, 0, pft, error);
+  close_stream(error);
+  _binary = false;
+}
+
+void M28Session::report_progress(bool final) {
+  const uint32_t now = millis();
+  if (!final && now - _last_report_ms < kProgressReportMs) {
+    return;
+  }
+  _last_report_ms = now;
+  const uint32_t elapsed = now - _started_ms;
+  const uint32_t speed = elapsed ? (uint64_t)_bytes * 1000 / elapsed : 0;
+  m28_log("%s %u bytes in %u ms (%u B/s)", final ? "Uploaded" : "Uploading",
+          (unsigned)_bytes, (unsigned)elapsed, (unsigned)speed);
+}
+
+bool M28Session::begin(const String& requested, String& error) {
+  reset_state();
+  _active = true;
+  if (!printer_connected()) {
+    error = "Printer is not connected";
+    return false;
+  }
+  // forget what the printer said before
+  drain(100, 1000);
+
+  recover_stale_binary_session();
+
+  // A previous failure may have left a file open in ASCII "saving" mode:
+  // the printer then writes every command into that file until M29.
+  serial_write(String("\nM29\n"));
+  drain(300, 3000);
+
+  // Opening a file for writing aborts an SD print
+  bool printing = false;
+  command("M27\n", 2000, [&](const char* line) {
+    if (strstr(line, "SD printing byte")) {
+      printing = true;
+    }
+  });
+  if (printing) {
+    error = "Printer is printing from the SD card";
+    return false;
+  }
+
+  if (!resolve_target(requested, error)) {
+    return false;
+  }
+
+  if (!serial_write("M28 B1 " + _path + "\n")) {
+    error = "Serial write failed";
+    return false;
+  }
+  if (wait_lines(
+          _reader,
+          [](const char* line) {
+            return strstr(line, "Switching to Binary Protocol") ? 1 : 0;
+          },
+          kCommandTimeoutMs) <= 0) {
+    error =
+        "Printer did not switch to binary mode (BINARY_FILE_TRANSFER "
+        "enabled?)";
+    return false;
+  }
+  _binary = _used_binary = true;
+
+  if (!query_sync(2000, error)) {
+    return false;
+  }
+
+  uint8_t payload[kMaxPayload];
+  payload[0] = 0;  // no dummy transfer
+  payload[1] = 0;  // no compression
+  memcpy(&payload[2], _path.c_str(), _path.length());
+  payload[2 + _path.length()] = 0;
+  _open_sent = true;
+  String pft;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!file_command(kMetaFileOpen, payload, _path.length() + 3, pft,
+                      error)) {
+      error = "Opening file on printer: " + error;
+      return false;
+    }
+    if (pft != "busy") {
+      break;
+    }
+    // An interrupted transfer is still marked active on the printer (its
+    // file was closed by M29): a binary CLOSE clears it
+    m28_log("Printer has a stale transfer, closing it");
+    String ignored;
+    file_command(kMetaFileClose, nullptr, 0, ignored, error);
+  }
+  if (pft != "success") {
+    error = "Printer could not create " + _path + " (PFT:" + pft + ")";
+    return false;
+  }
+  _file_open = true;
+  _started_ms = _last_report_ms = millis();
+  return true;
+}
+
+bool M28Session::write(const uint8_t* data, size_t len, String& error) {
+  size_t offset = 0;
+  while (offset < len) {
+    const uint16_t chunk = static_cast<uint16_t>(
+        std::min(len - offset, static_cast<size_t>(_payload)));
+    if (!queue_packet(kMetaFileWrite, &data[offset], chunk, error)) {
+      return false;
+    }
+    offset += chunk;
+    _bytes += chunk;
+  }
+  report_progress(false);
+  return true;
+}
+
+bool M28Session::finish(String& error, String& warning) {
+  if (!wait_acked(error)) {
+    return false;
+  }
+  String pft;
+  if (!file_command(kMetaFileClose, nullptr, 0, pft, error)) {
+    error = "Closing file on printer: " + error;
+    return false;
+  }
+  if (pft != "success") {
+    error = "Printer could not close " + _path + " (PFT:" + pft + ")";
+    return false;
+  }
+  _file_open = false;
+  if (!close_stream(error)) {
+    error = "Leaving binary mode: " + error;
+    return false;
+  }
+  report_progress(true);
+
+  // Every packet was acknowledged after its checksum was verified and the data
+  // written; the listing is a last check. Only a real size mismatch deletes.
+  std::vector<SdEntry> entries;
+  String list_error;
+  if (!list_sd(entries, list_error)) {
+    warning = "Uploaded, not verified: " + list_error;
+  } else {
+    const SdEntry* found = nullptr;
+    for (const auto& entry : entries) {
+      if (entry.path.equalsIgnoreCase(_path)) {
+        found = &entry;
+        break;
+      }
+    }
+    if (!found) {
+      warning = "Uploaded, but " + _path + " is not in the M20 listing";
+    } else if (found->size != _bytes) {
+      error = _path + " has " + String(found->size) + " bytes on the SD card, " +
+              String(_bytes) + " were sent. File deleted";
+      command("M30 /" + _path + "\n", kCommandTimeoutMs);
+      return false;
+    }
+  }
+  _active = false;
+  return true;
+}
+
+// Best effort: leave the printer in ASCII mode, file closed, SD mounted
+void M28Session::abort() {
+  if (!_active) {
+    return;
+  }
+  if (printer_connected()) {
+    String error;
+    if (_binary && query_sync(1000, error)) {
+      String pft;
+      if (_file_open) {
+        // closes and deletes the partial file
+        file_command(kMetaFileAbort, nullptr, 0, pft, error);
+      } else if (_open_sent) {
+        // ABORT would delete the printer's last selected file if ours was
+        // not opened, CLOSE is harmless
+        file_command(kMetaFileClose, nullptr, 0, pft, error);
+      }
+      close_stream(error);
+    }
+    // If the stream got closed with a file open, leave "saving" mode
+    serial_write(String("\nM29\n"));
+    drain(300, 2000);
+    if (_used_binary) {
+      // binary CLOSE/ABORT unmount the SD card
+      mount_sd(error);
+    }
+  }
+  _active = _binary = _file_open = _open_sent = false;
+}
+
+M28Session g_session;
+String g_message;  // stored file name or last error, for the final answer
+
+}  // namespace
+
+// Used by handleM28Upload()
+const String& m28_upload_message() { return g_message; }
 
 // M28 files uploader handle
-void HTTP_Server::M28Fileupload()
-{
-    // get authentication status
-    ESP3DAuthenticationLevel auth_level = AuthenticationService::getAuthenticatedLevel();
+void HTTP_Server::M28Fileupload() {
+  // Guest cannot upload - only admin
+  if (AuthenticationService::getAuthenticatedLevel() ==
+      ESP3DAuthenticationLevel::guest) {
+    pushError(ESP_ERROR_AUTHENTICATION, "Upload rejected", 401);
+    _upload_status = UPLOAD_STATUS_FAILED;
+    cancelUpload();
+    return;
+  }
 
-    // Guest cannot upload - only admin
-    if (auth_level == ESP3DAuthenticationLevel::guest)
-    {
-        pushError(ESP_ERROR_AUTHENTICATION, "Upload rejected", 401);
-        _upload_status = UPLOAD_STATUS_FAILED;
-        cancelUpload();
-        return;
-    }
+  HTTPUpload& upload = _webserver->upload();
+  String error;
+  int error_code = 0;
 
-    HTTPUpload& upload = _webserver->upload();
-    if (upload.status == UPLOAD_FILE_START)
-    {
-        mute_usb_serial_service(true);
+  switch (upload.status) {
+    case UPLOAD_FILE_START:
+      if (g_session.active()) {
+        g_session.abort();
+      }
+      g_message = "";
+      _upload_status = UPLOAD_STATUS_NONE;
+      mute_serial_service(true);
+      if (g_session.begin(upload.filename, error)) {
+        _upload_status = UPLOAD_STATUS_ONGOING;
+      } else {
+        error_code = ESP_ERROR_START_UPLOAD;
+      }
+      break;
 
-        if (initialize_upload(upload, _webserver))
-        {
-            _upload_status = UPLOAD_STATUS_ONGOING;
+    case UPLOAD_FILE_WRITE:
+      if (_upload_status == UPLOAD_STATUS_ONGOING &&
+          !g_session.write(upload.buf, upload.currentSize, error)) {
+        error_code = ESP_ERROR_UPLOAD;
+      }
+      break;
+
+    case UPLOAD_FILE_END:
+      if (_upload_status == UPLOAD_STATUS_ONGOING) {
+        String warning;
+        if (g_session.finish(error, warning)) {
+          _upload_status = UPLOAD_STATUS_SUCCESSFUL;
+          g_message = g_session.stored_path();
+          if (!warning.isEmpty()) {
+            esp3d_log_e("%s", warning.c_str());
+          }
+          m28_log("Upload done: %s", g_message.c_str());
+        } else {
+          error_code = ESP_ERROR_FILE_CLOSE;
         }
-        else
-        {
-            _upload_status = UPLOAD_STATUS_FAILED;
-            HTTP_Server::pushError(ESP_ERROR_FILE_WRITE, "Failed to initialize upload!");
-        }
-    }
-    else if (upload.status == UPLOAD_FILE_WRITE)
-    {
-        if (_upload_status == UPLOAD_STATUS_ONGOING)
-        {
-            if (!process_upload(upload))
-            {
-                _upload_status = UPLOAD_STATUS_FAILED;
-                HTTP_Server::pushError(ESP_ERROR_UPLOAD, "Failed to process uploaded block!");
+      }
+      break;
 
-                esp3d_log_e("Upload failed! After transferring %u bytes (%u byte of file). Last packet sync: %u. Aborting...",
-                    uploaded_size, expected_size, BinaryPacket::SyncNumber);
+    default:  // UPLOAD_FILE_ABORTED
+      if (_upload_status == UPLOAD_STATUS_ONGOING) {
+        error = "Upload aborted by the client or the network";
+        error_code = ESP_ERROR_UPLOAD_CANCELLED;
+      }
+      break;
+  }
 
-                String error = abort_upload(upload);
-                if (!error.isEmpty())
-                {
-                    esp3d_log_e("Upload abortion failed! Error: %s", error.c_str());
-                }
-            }
-        }
-    }
-    else if (upload.status == UPLOAD_FILE_END)
-    {
-        if (_upload_status == UPLOAD_STATUS_ONGOING)
-        {
-            String error;
-            if (finalize_upload(upload, error))
-            {
-                g_UploadProgress.finish();
-                m28_log("File upload Complete! Closing file... Expected file size on SD: %u bytes. Total TX bytes: %u",
-                    expected_size, uploaded_size);
+  if (error_code != 0) {
+    esp3d_log_e("M28 upload failed: %s", error.c_str());
+    // clean up the printer side before answering
+    g_session.abort();
+    _upload_status = UPLOAD_STATUS_FAILED;
+    g_message = error;
+    pushError(error_code, error.c_str());
+    cancelUpload();
+  }
 
-                _upload_status = UPLOAD_STATUS_SUCCESSFUL;
-            }
-            else
-            {
-                _upload_status = UPLOAD_STATUS_FAILED;
-
-                esp3d_log_e("Finalize Upload FAIL: %s", error.c_str());
-                HTTP_Server::pushError(ESP_ERROR_FILE_CLOSE, error.c_str());
-            }
-        }
-    }
-    else
-    {
-        // error
-        _upload_status = UPLOAD_STATUS_FAILED;
-        HTTP_Server::pushError(ESP_ERROR_FILE_WRITE, "File write aborted");
-        esp3d_log_e("File upload aborted or there was a network failure!");
-    }
-
-    if (_upload_status == UPLOAD_STATUS_FAILED)
-    {
-        cancelUpload();
-    }
-
-    if (_upload_status == UPLOAD_STATUS_SUCCESSFUL)
-    {
-        // filepath without leading / (since M20 command omits it)
-        auto filepath = upload.filename.startsWith("/") ? upload.filename.substring(1) : upload.filename;
-        if (!check_file_size(expected_size, filepath))
-        {
-            HTTP_Server::pushError(ESP_ERROR_FILE_WRITE, "Uploaded file corrupted!");
-            if (!delete_uploaded_file(filepath))
-            {
-                HTTP_Server::pushError(ESP_ERROR_FILE_WRITE, "Can't delete uploaded file!");
-            }
-        }
-        else
-        {
-            m28_log("File uploaded successfully: %s", filepath.c_str());
-        }
-    }
-
-    // if upload is finished/cancelled/aborted
-    if (_upload_status != UPLOAD_STATUS_ONGOING)
-    {
-        if (validation_task_handle)
-        {
-            if (has_any_filewrite_error)
-            {
-                // Just wait a little, the task might need to print somthing if case of error
-                ESP3DHal::wait(100);
-            }
-
-            vTaskDelete(validation_task_handle);
-            validation_task_handle = NULL;
-        }
-
-        if (!swicth_back_ascii_mode())
-        {
-            HTTP_Server::pushError(ESP_ERROR_FILE_WRITE, "Printer still in binary mode. Reboot required!");
-        }
-
-        // we should unmute usb serial service to allow message forwarding, but wait a little for last messages from printer
-        ESP3DHal::wait(100);
-        clear_rx_blocking();
-        mute_usb_serial_service(false);
-    }
+  if (_upload_status != UPLOAD_STATUS_ONGOING && !g_session.active()) {
+    mute_serial_service(false);
+  }
 }
 
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-void UploadProgress::init(const String& filename, const uint32_t overall_size)
-{
-    total = overall_size;
-    current_speed = last_reported = uploaded = 0;
-    started_at = millis();
-}
-
-void UploadProgress::update(const uint32_t uploaded_size, uint32_t delta_millis)
-{
-    uploaded += uploaded_size;
-    bool finished = uploaded == total;
-
-    if (delta_millis > 0)
-    {
-        current_speed = (uploaded_size * 1000 / delta_millis);
-    }
-
-    if (millis() - last_reported > report_threshold)
-    {
-        const auto upload_pct = finished ? 100 : (int)ceil((uploaded / (float)total) * 100);
-
-        const unsigned long total_elapsed_ms = (millis() - started_at);
-        const unsigned long total_elapsed = total_elapsed_ms / 1000;
-
-        unsigned long rest = total - uploaded;
-        const auto ETA = finished ? total_elapsed : (current_speed > 0 ? rest / current_speed : 0);
-        const auto ETAs = ETA % 60;
-        const auto ETAm = ETA / 60;
-
-        { // message allocation range
-
-            const auto speed = (finished ? (total / total_elapsed_ms) * 1000 : current_speed) / 1024;
-            snprintf(UploadProgress::buffer, sizeof(UploadProgress::buffer),
-                "%s: %dKb (%d%%), %s speed: %ldKb/s, %s: %.2ldm %.2lds",
-                (finished ? "Finished" : "Uploaded"),
-                uploaded / 1024, upload_pct,
-                (finished ? "Average" : "Write"), speed,
-                (finished ? "Elapsed" : "ETA"),
-                ETAm, ETAs);
-
-            m28_log("%s", UploadProgress::buffer);
-            last_reported = millis();
-        }
-    }
-}
-
-void UploadProgress::finish()
-{
-    last_reported = 0;
-    uploaded = total;
-
-    // Last report
-    update(0, 0);
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-/** */
-inline bool is_valid_response_char(char ch)
-{
-    if (IsPriterInBinaryMode)
-    {
-        return ch == 'o' || ch == 'k' || isdigit(ch) || isspace(ch);
-    }
-    return true;
-}
-
-/** */
-void upload_validation_task(void* arg)
-{
-    static uint8_t response_buffer[128];
-    do
-    {
-        bool is_response_invalid = false;
-
-        auto num_read = SerialService.readBytes(response_buffer, sizeof(response_buffer));
-        auto i = 0;
-        for (;i < num_read; ++i)
-        {
-            // valid responses are only `okN` - where N is a number and newlines
-            if (!is_valid_response_char(response_buffer[i]))
-            {
-                is_response_invalid = true;
-                break;
-            }
-        }
-
-        // Error might happen ouside task - it has to be suspended as well
-        if (has_any_filewrite_error || is_response_invalid)
-        {
-            if (is_response_invalid)
-            {
-                while (auto zero = memchr(response_buffer, 0, sizeof(response_buffer)))
-                {
-                    *(char*)zero = 0x01;
-                }
-
-                esp3d_log_e("Upload validation task detected transmission error! Invalid character at index: %d - '%c' (0x%x) in [len:%d, data:'%.*s']",
-                    i, response_buffer[i], response_buffer[i], num_read, num_read, response_buffer);
-
-                has_any_filewrite_error = true;
-            }
-            vTaskSuspend(NULL);
-        }
-        vTaskDelay(pdMS_TO_TICKS(1));
-    }
-    while (true);
-}
-
-/**
- *  Generic read function that waits for response from serial.
- *
- * MaxSize - size of buffer where response will be stored (you need lesser size for smaller responses)
- *
- * @param target_str - expected response from serial, if nullptr - will just read everything, during @wait_ms
- * @param out_read - optional output buffer to store read data, if target_str is nullptr - will store everything
- * @param wait_ms  - how long to wait for target response phrase
- *
- * @return true if expected response was received, false otherwise
- */
-template<size_t MaxSize> bool wait_serial_response(const char* target_str, String* out_read, uint32_t wait_ms)
-{
-    // length of response to wait for (if response is nullptr - we just wait for any data)
-    auto awaiting_len = target_str ? strlen(target_str) : MaxSize - 1;
-
-    static char response_buffer[MaxSize];
-    auto response_read = 0;
-    bool response_found = false;
-
-    if (awaiting_len >= sizeof(response_buffer))
-    {
-        esp3d_log_e("Response to wait for is too big! (need %d, has %d)", awaiting_len, sizeof(response_buffer));
-        return false;
-    }
-
-    TickType_t timeout_ticks = pdMS_TO_TICKS(wait_ms);
-    TimeOut_t connection_timeout;
-    vTaskSetTimeOutState(&connection_timeout);
-    do
-    {
-        auto available = sizeof(response_buffer) - response_read;
-        if (available <= 0)
-        {
-            // buffer is full
-            esp3d_log_e("Response buffer is full! Rewind! Data already in buffer: '%.*s'.", sizeof(response_buffer), response_buffer);
-            response_read = 0;
-            available = sizeof(response_buffer);
-        }
-
-        // append to previous read
-        uint8_t* line = (uint8_t*)&response_buffer[response_read];
-
-        auto read = SerialService.readBytes(line, available);
-        if (read <= 0)
-        {
-            vTaskDelay(pdMS_TO_TICKS(1));
-            continue;
-        }
-
-        response_read += read;
-
-        // re-set timeout after each read (if we receive a lot of data)
-        vTaskSetTimeOutState(&connection_timeout);
-
-        // Check every received line for response for early exit
-        if (response_read >= awaiting_len)
-        {
-            // But only if we have something to wait for
-            if (target_str != nullptr)
-            {
-                response_found = strstr(response_buffer, target_str) != nullptr;
-            }
-        }
-    }
-    while (!response_found && xTaskCheckForTimeOut(&connection_timeout, &timeout_ticks) == pdFALSE);
-
-    if (out_read != nullptr)
-    {
-        // Replace \0 with spaces
-        while(auto zero = memchr(response_buffer, 0, response_read))
-        {
-            *(char*)zero = ' ';
-        }
-
-        *out_read = String(response_buffer, response_read);
-    }
-
-    return response_found;
-}
-
-///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-
-#endif // HTTP_FEATURE && (COMMUNICATION_PROTOCOL == RAW_SERIAL) && defined(ARDUINO_ARCH_ESP32)
+#endif  // HTTP_FEATURE && (COMMUNICATION_PROTOCOL == RAW_SERIAL) &&
+        // defined(ARDUINO_ARCH_ESP32)

@@ -247,7 +247,11 @@ static void cdc_acm_reset_in_transfer(cdc_dev_t *cdc_dev) {
   usb_transfer_t *transfer = cdc_dev->data.in_xfer;
   uint8_t **ptr = (uint8_t **)(&(transfer->data_buffer));
   *ptr = cdc_dev->data.in_data_buffer_base;
-  transfer->num_bytes = transfer->data_buffer_size;
+  // one packet per transfer, see cdc_acm_transfers_allocate()
+  const uint16_t mps = cdc_dev->data.in_mps;
+  transfer->num_bytes = (mps > 0 && mps <= transfer->data_buffer_size)
+                            ? mps
+                            : transfer->data_buffer_size;
 }
 
 /**
@@ -731,6 +735,13 @@ static esp_err_t cdc_acm_transfers_allocate(cdc_dev_t *cdc_dev,
     cdc_dev->data.in_xfer->context = cdc_dev;
     cdc_dev->data.in_mps = USB_EP_DESC_GET_MPS(in_ep_desc);
     cdc_dev->data.in_data_buffer_base = cdc_dev->data.in_xfer->data_buffer;
+    // One packet per transfer. A bulk IN transfer completes on a short packet
+    // or when full, and USB-UART bridges (CH340, ...) send no zero length
+    // packet after a full one: data ending on a packet boundary would wait in
+    // the buffer until the device sends something else.
+    if (cdc_dev->data.in_mps > 0 && cdc_dev->data.in_mps <= in_buf_len) {
+      cdc_dev->data.in_xfer->num_bytes = cdc_dev->data.in_mps;
+    }
   }
 
   // 4. Setup OUT bulk transfer (if it is required (out_buf_len > 0))

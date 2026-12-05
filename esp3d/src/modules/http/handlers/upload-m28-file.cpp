@@ -45,12 +45,23 @@
 
 #define m28_log(...) esp3d_log_d(__VA_ARGS__)
 
-// Number of packets sent ahead of the printer's acknowledgements.
-// M28_UPLOAD_WINDOW * 64 bytes must fit in the printer's serial RX buffer
+// Maximum number of packets sent ahead of the printer's acknowledgements.
+// window * 64 bytes must stay well below the printer's serial RX buffer
 // (Marlin RX_BUFFER_SIZE): when the printer is busy writing to the SD card the
 // UART keeps receiving, and anything beyond the buffer is lost.
 #ifndef M28_UPLOAD_WINDOW
 #define M28_UPLOAD_WINDOW 16
+#endif
+// Defaults, can be changed per upload with the form fields m28window,
+// m28batch and m28pace (see M28Options)
+#ifndef M28_UPLOAD_DEFAULT_WINDOW
+#define M28_UPLOAD_DEFAULT_WINDOW 12
+#endif
+#ifndef M28_UPLOAD_DEFAULT_BATCH
+#define M28_UPLOAD_DEFAULT_BATCH 1
+#endif
+#ifndef M28_UPLOAD_DEFAULT_PACE_MS
+#define M28_UPLOAD_DEFAULT_PACE_MS 0
 #endif
 
 namespace {
@@ -66,14 +77,23 @@ constexpr uint16_t kFooterSize = 2;
 constexpr uint16_t kPacketSize = 64;
 constexpr uint16_t kMaxPayload = kPacketSize - kHeaderSize - kFooterSize;
 
-constexpr uint8_t kWindow = M28_UPLOAD_WINDOW;
-// Packets per USB transfer: fewer, larger transfers than one per packet
-constexpr size_t kTxBatch = 4 * kPacketSize;
+constexpr uint8_t kWindow = M28_UPLOAD_WINDOW;  // window storage
+// Up to this many packets per USB transfer
+constexpr uint8_t kMaxBatch = 4;
+constexpr size_t kTxBatch = kMaxBatch * kPacketSize;
 static_assert(kWindow >= 1 && kWindow <= 64 && (kWindow & (kWindow - 1)) == 0,
               "M28_UPLOAD_WINDOW must be a power of two between 1 and 64");
 
-constexpr uint32_t kAckTimeoutMs = 2000;      // no progress -> resend window
-constexpr uint8_t kMaxResendRounds = 10;      // resend rounds without progress
+// No acknowledgement for this long: ask the printer which packet it expects
+// (SYNC, answered in any state) and resend from there. Covers lost "ok" and
+// lost "rs" lines: after a resend request the printer silently drops every
+// packet except the one it asked for.
+constexpr uint32_t kAckTimeoutMs = 1000;
+constexpr uint32_t kSyncRetryMs = 1000;  // SYNC not answered: ask again
+// Give up before Marlin's own transfer timeout (10 s) deletes the file
+constexpr uint32_t kStallLimitMs = 9000;
+constexpr uint8_t kMaxResendRounds = 20;      // resend requests without progress
+constexpr uint32_t kStatsReportMs = 1000;
 constexpr uint32_t kCommandTimeoutMs = 3000;  // ASCII command response
 constexpr uint32_t kFileOpTimeoutMs = 10000;  // SD open/close can be slow
 constexpr uint32_t kProgressReportMs = 5000;
@@ -144,6 +164,8 @@ class LineReader {
   void reset() {
     _rx_len = _rx_pos = _len = 0;
     _line[0] = 0;
+    received = 0;
+    last_rx_ms = millis();
   }
 
   // Returns true when a complete line is available in line()
@@ -156,6 +178,8 @@ class LineReader {
           _rx_len = 0;
           return false;
         }
+        received += _rx_len;
+        last_rx_ms = millis();
       }
       const char c = static_cast<char>(_rx[_rx_pos++]);
       if (c == '\n') {
@@ -173,6 +197,9 @@ class LineReader {
   }
 
   const char* line() const { return _line; }
+
+  uint32_t received = 0;     // bytes read from the printer
+  uint32_t last_rx_ms = 0;   // when bytes were last read
 
  private:
   uint8_t _rx[128];
@@ -294,8 +321,21 @@ struct SdEntry {
 // Upload session
 // ---------------------------------------------------------------------------
 
+// Transfer tuning, per upload (form fields m28window, m28batch, m28pace)
+struct M28Options {
+  uint8_t window = M28_UPLOAD_DEFAULT_WINDOW;  // packets in flight, 1..kWindow
+  uint8_t batch = M28_UPLOAD_DEFAULT_BATCH;    // packets per USB transfer
+  uint8_t pace_ms = M28_UPLOAD_DEFAULT_PACE_MS;  // pause after each transfer
+};
+
 class M28Session {
  public:
+  void set_options(const M28Options& options) {
+    _opt = options;
+    _opt.window = std::min<uint8_t>(std::max<uint8_t>(_opt.window, 1), kWindow);
+    _opt.batch = std::min<uint8_t>(std::max<uint8_t>(_opt.batch, 1), kMaxBatch);
+    _opt.pace_ms = std::min<uint8_t>(_opt.pace_ms, 20);
+  }
   bool begin(const String& requested, String& error);
   bool write(const uint8_t* data, size_t len, String& error);
   bool finish(String& error, String& warning);
@@ -322,12 +362,16 @@ class M28Session {
   }
   bool mount_sd(String& error);
   bool list_sd(std::vector<SdEntry>& entries, String& error);
+  bool list_sd_once(std::vector<SdEntry>& entries, String& error);
   bool resolve_target(const String& requested, String& error);
 
   // Binary mode
   void on_binary_line(const char* line);
   void on_ack(uint8_t sync);
   void on_resend_request(uint8_t sync);
+  void on_sync_answer(uint8_t sync);
+  void send_sync();
+  void report_stats(bool force);
   bool service(String& error);
   void send_slot(uint8_t sync);
   void flush_tx();
@@ -335,13 +379,30 @@ class M28Session {
                     String& error);
   bool wait_acked(String& error);
   bool file_command(uint8_t meta, const uint8_t* payload, uint16_t len,
-                    String& pft, String& error);
+                    String& pft, String& error, bool* repeated = nullptr);
   bool query_sync(uint32_t timeout_ms, String& error);
   bool close_stream(String& error);
   void recover_stale_binary_session();
   void report_progress(bool final);
 
   LineReader _reader;
+  M28Options _opt;
+
+  // diagnostics, logged every second during the transfer
+  struct Stats {
+    uint32_t acks = 0;           // "ok<n>" lines
+    uint32_t resend_requests = 0;  // "rs<n>" lines
+    uint32_t syncs = 0;          // SYNC sent after an ack timeout
+    uint32_t sync_answers = 0;   // "ss<n>" answers to those
+    uint32_t printer_errors = 0;  // corrupt / out of order / timeout lines
+    uint32_t usb_writes = 0;
+    uint32_t usb_write_errors = 0;
+  } _stats;
+  uint32_t _last_stats_ms = 0;
+  bool _sync_pending = false;   // SYNC sent, waiting for "ss<n>"
+  uint32_t _sync_sent_ms = 0;
+  uint8_t _sync_at = 0;         // _next when the SYNC was sent
+  bool _closing = false;        // stream CLOSE in flight: no SYNC recovery
 
   // sliding window: packets [_base, _next) are sent, not yet acknowledged
   Packet _window[kWindow];
@@ -382,6 +443,11 @@ void M28Session::reset_state() {
   _last_progress_ms = 0;
   _payload = kMaxPayload;
   _tx_len = 0;
+  _stats = Stats();
+  _last_stats_ms = millis();
+  _sync_pending = false;
+  _sync_sent_ms = 0;
+  _closing = false;
   _expect_pft = _pft_seen = _ss_seen = false;
   _pft = "";
   _fatal = "";
@@ -405,7 +471,9 @@ void M28Session::drain(uint32_t quiet_ms, uint32_t max_ms) {
 template <typename OnLine>
 bool M28Session::command(const String& cmd, uint32_t timeout_ms,
                          OnLine&& on_line) {
-  if (!serial_write(cmd)) {
+  // the newline ends any stray bytes left from binary mode, so they cannot
+  // prefix the command (Marlin ignores empty lines)
+  if (!serial_write("\n" + cmd)) {
     return false;
   }
   return wait_lines(
@@ -433,13 +501,25 @@ bool M28Session::mount_sd(String& error) {
   return card_ok;
 }
 
+// A lost line ("SD card ok", "End file list") fails a listing: try twice
 bool M28Session::list_sd(std::vector<SdEntry>& entries, String& error) {
+  for (int attempt = 0; attempt < 2; attempt++) {
+    entries.clear();
+    if (list_sd_once(entries, error)) {
+      return true;
+    }
+    drain(200, 2000);
+  }
+  return false;
+}
+
+bool M28Session::list_sd_once(std::vector<SdEntry>& entries, String& error) {
   if (!mount_sd(error)) {
     return false;
   }
   bool listing = false;
   bool no_media = false;
-  if (!serial_write(String("M20\n"))) {
+  if (!serial_write(String("\nM20\n"))) {
     error = "Serial write failed";
     return false;
   }
@@ -543,8 +623,10 @@ bool M28Session::resolve_target(const String& requested, String& error) {
 void M28Session::on_binary_line(const char* line) {
   int number;
   if ((number = number_after(line, "ok")) >= 0) {
+    _stats.acks++;
     on_ack(static_cast<uint8_t>(number));
   } else if ((number = number_after(line, "rs")) >= 0) {
+    _stats.resend_requests++;
     on_resend_request(static_cast<uint8_t>(number));
   } else if ((number = number_after(line, "ss")) >= 0) {
     // "ss<sync>,<buffer size>,<version>"
@@ -552,6 +634,11 @@ void M28Session::on_binary_line(const char* line) {
     _ss_sync = static_cast<uint8_t>(number);
     const char* comma = strchr(line, ',');
     _ss_buffer = comma ? atoi(comma + 1) : 0;
+    if (_sync_pending) {
+      _sync_pending = false;
+      _stats.sync_answers++;
+      on_sync_answer(_ss_sync);
+    }
   } else if (starts_with(line, "PFT:")) {
     if (_expect_pft) {
       _pft = line + 4;
@@ -563,8 +650,68 @@ void M28Session::on_binary_line(const char* line) {
   } else if (number_after(line, "fe") >= 0) {
     _fatal = "Printer reported a fatal transfer error";
   } else if (line[0]) {
+    if (strstr(line, "corrupt") || strstr(line, "out of order") ||
+        strstr(line, "timeout") || strstr(line, "overrun")) {
+      _stats.printer_errors++;
+    }
     m28_log("printer: %s", line);
   }
+}
+
+// "ss<n>" after an ack timeout: the printer has processed everything before
+// n. Lost "ok" lines are recovered by moving the window. Packets from n up to
+// the SYNC were lost or dropped (after a lost "rs" the printer ignores all
+// but the one it asked for): resend from n.
+void M28Session::on_sync_answer(uint8_t sync) {
+  const uint8_t in_flight = _next - _base;
+  const uint8_t offset = sync - _base;
+  if (offset > in_flight) {
+    m28_log("Printer expects packet %u, outside of the window %u..%u",
+            (unsigned)sync, (unsigned)_base, (unsigned)_next);
+    return;
+  }
+  if (offset > 0) {
+    _base = sync;
+    _last_progress_ms = millis();
+    _resend_rounds = 0;
+  }
+  if (sync != _sync_at) {
+    m28_log("Printer expects packet %u (sent up to %u), resending from there",
+            (unsigned)sync, (unsigned)_sync_at);
+    _resend_from = sync;
+    _resend_pending = sync != _next;
+  }
+}
+
+void M28Session::send_sync() {
+  flush_tx();
+  Packet packet;
+  packet.build(kMetaSync, 0, nullptr, 0);
+  _stats.usb_writes++;
+  if (!serial_write(packet.data, packet.size)) {
+    _stats.usb_write_errors++;
+  }
+  _sync_pending = true;
+  _sync_sent_ms = millis();
+  _sync_at = _next;
+  _stats.syncs++;
+}
+
+void M28Session::report_stats(bool force) {
+  const uint32_t now = millis();
+  if (!force && now - _last_stats_ms < kStatsReportMs) {
+    return;
+  }
+  _last_stats_ms = now;
+  m28_log(
+      "stats: sent %u B, window %u..%u, printer->esp %u B (last %u ms ago), "
+      "ok %u, rs %u, sync %u/%u, printer errors %u, usb writes %u (failed %u)",
+      (unsigned)_bytes, (unsigned)_base, (unsigned)_next,
+      (unsigned)_reader.received, (unsigned)(now - _reader.last_rx_ms),
+      (unsigned)_stats.acks, (unsigned)_stats.resend_requests,
+      (unsigned)_stats.sync_answers, (unsigned)_stats.syncs,
+      (unsigned)_stats.printer_errors, (unsigned)_stats.usb_writes,
+      (unsigned)_stats.usb_write_errors);
 }
 
 // "ok<n>": packets up to n are written (Marlin processes them in order)
@@ -606,12 +753,13 @@ void M28Session::on_resend_request(uint8_t sync) {
 // Queues a packet for sending; flush_tx() writes the batch
 void M28Session::send_slot(uint8_t sync) {
   const Packet& packet = _window[sync & (kWindow - 1)];
-  if (_tx_len + packet.size > sizeof(_tx)) {
+  const size_t capacity = _opt.batch * kPacketSize;
+  if (_tx_len + packet.size > capacity) {
     flush_tx();
   }
   memcpy(&_tx[_tx_len], packet.data, packet.size);
   _tx_len += packet.size;
-  if (_tx_len + kPacketSize > sizeof(_tx)) {
+  if (_tx_len + kPacketSize > capacity) {
     flush_tx();
   }
 }
@@ -621,11 +769,16 @@ void M28Session::flush_tx() {
   if (_tx_len == 0) {
     return;
   }
+  _stats.usb_writes++;
   if (!serial_write(_tx, _tx_len)) {
     // resent after an ack timeout
+    _stats.usb_write_errors++;
     m28_log("Serial write of %u bytes failed", (unsigned)_tx_len);
   }
   _tx_len = 0;
+  if (_opt.pace_ms) {
+    vTaskDelay(pdMS_TO_TICKS(_opt.pace_ms));
+  }
 }
 
 // Processes printer responses, resends and ack timeouts
@@ -645,24 +798,30 @@ bool M28Session::service(String& error) {
     send_slot(_resend_from++);
     _resend_pending = _resend_from != _next;
   }
-  if (_next != _base && millis() - _last_progress_ms > kAckTimeoutMs) {
-    if (++_resend_rounds > kMaxResendRounds) {
-      error = "Printer stopped acknowledging packets";
+  const uint32_t now = millis();
+  if (_next != _base) {
+    const uint32_t stalled = now - _last_progress_ms;
+    if (stalled > kStallLimitMs) {
+      report_stats(true);
+      error = "Printer stopped acknowledging packets: nothing for " +
+              String(stalled) + " ms, last data from the printer " +
+              String(now - _reader.last_rx_ms) + " ms ago";
       return false;
     }
-    // Resend only the oldest packet: if the printer is just slow, the rest is
-    // still in its RX buffer. It answers "ok<n>" again for a duplicate, or
-    // "rs<n>", which resends the window.
-    m28_log("No ack for packet %u, resending it", (unsigned)_base);
-    send_slot(_base);
-    _last_progress_ms = millis();
+    if (stalled > kAckTimeoutMs && !_closing &&
+        (!_sync_pending || now - _sync_sent_ms > kSyncRetryMs)) {
+      m28_log("No ack after packet %u for %u ms, asking the printer",
+              (unsigned)_base, (unsigned)stalled);
+      send_sync();
+    }
   }
+  report_stats(false);
   return true;
 }
 
 bool M28Session::queue_packet(uint8_t meta, const uint8_t* payload,
                               uint16_t len, String& error) {
-  while (static_cast<uint8_t>(_next - _base) >= kWindow) {
+  while (static_cast<uint8_t>(_next - _base) >= _opt.window) {
     if (!service(error)) {
       return false;
     }
@@ -691,49 +850,78 @@ bool M28Session::wait_acked(String& error) {
   return true;
 }
 
-// Sends a file command and waits for its "PFT:<result>" answer
+// Sends a file command and waits for its "PFT:<result>" answer. If the
+// answer is lost the command is sent once more and *repeated is set: the
+// second answer then reflects the first command ("busy" after OPEN means it
+// is open, "invalid" after CLOSE means it is closed).
 bool M28Session::file_command(uint8_t meta, const uint8_t* payload,
-                              uint16_t len, String& pft, String& error) {
-  _expect_pft = true;
-  _pft_seen = false;
-  _pft = "";
-  bool ok = queue_packet(meta, payload, len, error) && wait_acked(error);
-  const uint32_t start = millis();
-  while (ok && !_pft_seen) {
-    if (millis() - start > kFileOpTimeoutMs) {
-      error = "No answer from the printer";
-      ok = false;
-    } else if (!service(error)) {
-      ok = false;
-    } else {
+                              uint16_t len, String& pft, String& error,
+                              bool* repeated) {
+  if (repeated) {
+    *repeated = false;
+  }
+  bool answered = false;
+  for (int attempt = 0; attempt < 2 && !answered; attempt++) {
+    if (attempt > 0) {
+      m28_log("No PFT answer, sending the file command again");
+      if (repeated) {
+        *repeated = true;
+      }
+    }
+    _expect_pft = true;
+    _pft_seen = false;
+    _pft = "";
+    if (!queue_packet(meta, payload, len, error) || !wait_acked(error)) {
+      _expect_pft = false;
+      return false;
+    }
+    const uint32_t start = millis();
+    while (!_pft_seen && millis() - start < kFileOpTimeoutMs) {
+      if (!service(error)) {
+        _expect_pft = false;
+        return false;
+      }
       flush_tx();
       vTaskDelay(1);
     }
+    answered = _pft_seen;
   }
   _expect_pft = false;
   pft = _pft;
-  return ok;
+  if (!answered) {
+    error = "No answer from the printer";
+  }
+  return answered;
 }
 
 // SYNC is answered in any stream state: "ss<expected sync>,..."
 bool M28Session::query_sync(uint32_t timeout_ms, String& error) {
   flush_tx();
   _ss_seen = false;
+  _sync_pending = false;
   Packet packet;
   packet.build(kMetaSync, 0, nullptr, 0);
-  if (!serial_write(packet.data, packet.size)) {
-    error = "Serial write failed";
-    return false;
-  }
   const uint32_t start = millis();
+  uint32_t sent_ms = 0;
+  bool sent = false;
   while (!_ss_seen) {
+    const uint32_t now = millis();
+    // the request or its answer may get lost: ask again every 300 ms
+    if (!sent || now - sent_ms >= 300) {
+      if (!serial_write(packet.data, packet.size)) {
+        error = "Serial write failed";
+        return false;
+      }
+      sent = true;
+      sent_ms = now;
+    }
     while (_reader.poll() && !_ss_seen) {
       on_binary_line(_reader.line());
     }
     if (_ss_seen) {
       break;
     }
-    if (millis() - start > timeout_ms || !printer_connected()) {
+    if (now - start > timeout_ms || !printer_connected()) {
       error = "No answer to the binary SYNC request";
       return false;
     }
@@ -749,13 +937,35 @@ bool M28Session::query_sync(uint32_t timeout_ms, String& error) {
   return true;
 }
 
+// Back to ASCII mode. In ASCII mode SYNC is not answered, so a lost "ok"
+// must not start the SYNC recovery: wait for the ack, else probe with SYNC.
 bool M28Session::close_stream(String& error) {
-  if (!queue_packet(kMetaStreamClose, nullptr, 0, error) ||
-      !wait_acked(error)) {
-    return false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    _closing = true;
+    bool ok = queue_packet(kMetaStreamClose, nullptr, 0, error);
+    const uint32_t start = millis();
+    while (ok && _next != _base && millis() - start < 1500) {
+      flush_tx();
+      vTaskDelay(1);
+      ok = service(error);
+    }
+    _closing = false;
+    if (!ok) {
+      return false;
+    }
+    if (_next == _base) {
+      _binary = false;
+      return true;
+    }
+    // no ack: if SYNC is answered the printer is still in binary mode
+    String probe_error;
+    if (!query_sync(600, probe_error)) {
+      _binary = false;
+      return true;
+    }
   }
-  _binary = false;
-  return true;
+  error = "Printer did not leave binary mode";
+  return false;
 }
 
 // The printer may still be in binary mode, e.g. if the ESP restarted during a
@@ -819,24 +1029,28 @@ bool M28Session::begin(const String& requested, String& error) {
     return false;
   }
 
-  if (!serial_write("M28 B1 " + _path + "\n")) {
-    error = "Serial write failed";
-    return false;
+  // From here the printer may be in binary mode: abort() cleans up
+  _binary = _used_binary = true;
+  bool binary = false;
+  for (int attempt = 0; attempt < 2 && !binary; attempt++) {
+    // a repeated M28 is ignored if the first one switched already
+    if (!serial_write("\nM28 B1 " + _path + "\n")) {
+      error = "Serial write failed";
+      return false;
+    }
+    wait_lines(
+        _reader,
+        [](const char* line) {
+          return strstr(line, "Switching to Binary Protocol") ? 1 : 0;
+        },
+        2000);
+    // that line may get lost: an answer to SYNC confirms binary mode
+    binary = query_sync(1500, error);
   }
-  if (wait_lines(
-          _reader,
-          [](const char* line) {
-            return strstr(line, "Switching to Binary Protocol") ? 1 : 0;
-          },
-          kCommandTimeoutMs) <= 0) {
+  if (!binary) {
     error =
         "Printer did not switch to binary mode (BINARY_FILE_TRANSFER "
         "enabled?)";
-    return false;
-  }
-  _binary = _used_binary = true;
-
-  if (!query_sync(2000, error)) {
     return false;
   }
 
@@ -845,22 +1059,21 @@ bool M28Session::begin(const String& requested, String& error) {
   payload[1] = 0;  // no compression
   memcpy(&payload[2], _path.c_str(), _path.length());
   payload[2 + _path.length()] = 0;
-  _open_sent = true;
+  // An interrupted transfer may still be marked active on the printer (its
+  // file closed by M29), OPEN would answer "busy": a CLOSE clears it, and
+  // answers "PFT:invalid" when there is none. After that "busy" can only mean
+  // that our own OPEN worked and its answer was lost.
   String pft;
-  for (int attempt = 0; attempt < 2; attempt++) {
-    if (!file_command(kMetaFileOpen, payload, _path.length() + 3, pft,
-                      error)) {
-      error = "Opening file on printer: " + error;
-      return false;
-    }
-    if (pft != "busy") {
-      break;
-    }
-    // An interrupted transfer is still marked active on the printer (its
-    // file was closed by M29): a binary CLOSE clears it
-    m28_log("Printer has a stale transfer, closing it");
-    String ignored;
-    file_command(kMetaFileClose, nullptr, 0, ignored, error);
+  file_command(kMetaFileClose, nullptr, 0, pft, error);
+  _open_sent = true;
+  bool repeated = false;
+  if (!file_command(kMetaFileOpen, payload, _path.length() + 3, pft, error,
+                    &repeated)) {
+    error = "Opening file on printer: " + error;
+    return false;
+  }
+  if (repeated && pft == "busy") {
+    pft = "success";
   }
   if (pft != "success") {
     error = "Printer could not create " + _path + " (PFT:" + pft + ")";
@@ -868,6 +1081,8 @@ bool M28Session::begin(const String& requested, String& error) {
   }
   _file_open = true;
   _started_ms = _last_report_ms = millis();
+  m28_log("Transfer: window %u packets, %u packet(s) per USB write, pause %u ms",
+          (unsigned)_opt.window, (unsigned)_opt.batch, (unsigned)_opt.pace_ms);
   return true;
 }
 
@@ -892,20 +1107,25 @@ bool M28Session::finish(String& error, String& warning) {
     return false;
   }
   String pft;
-  if (!file_command(kMetaFileClose, nullptr, 0, pft, error)) {
+  bool repeated = false;
+  if (!file_command(kMetaFileClose, nullptr, 0, pft, error, &repeated)) {
     error = "Closing file on printer: " + error;
     return false;
+  }
+  if (repeated && pft == "invalid") {
+    pft = "success";  // the first CLOSE worked, its answer was lost
   }
   if (pft != "success") {
     error = "Printer could not close " + _path + " (PFT:" + pft + ")";
     return false;
   }
   _file_open = false;
+  report_progress(true);
+  report_stats(true);
   if (!close_stream(error)) {
     error = "Leaving binary mode: " + error;
     return false;
   }
-  report_progress(true);
 
   // Every packet was acknowledged after its checksum was verified and the data
   // written; the listing is a last check. Only a real size mismatch deletes.
@@ -940,9 +1160,13 @@ void M28Session::abort() {
     return;
   }
   _tx_len = 0;  // unsent packets of the failed transfer
+  if (_binary) {
+    report_stats(true);
+  }
   if (printer_connected()) {
     String error;
-    if (_binary && query_sync(1000, error)) {
+    // a busy printer may not answer at once (it aborts by itself after 10 s)
+    if (_binary && query_sync(6000, error)) {
       String pft;
       if (_file_open) {
         // closes and deletes the partial file
@@ -999,6 +1223,20 @@ void HTTP_Server::M28Fileupload() {
       g_total = _webserver->hasArg(upload.filename + "S")
                     ? _webserver->arg(upload.filename + "S").toInt()
                     : 0;
+      {
+        // optional tuning fields, for tests: m28window, m28batch, m28pace
+        M28Options options;
+        if (_webserver->hasArg("m28window")) {
+          options.window = _webserver->arg("m28window").toInt();
+        }
+        if (_webserver->hasArg("m28batch")) {
+          options.batch = _webserver->arg("m28batch").toInt();
+        }
+        if (_webserver->hasArg("m28pace")) {
+          options.pace_ms = _webserver->arg("m28pace").toInt();
+        }
+        g_session.set_options(options);
+      }
       mute_serial_service(true);
       if (g_session.begin(upload.filename, error)) {
         _upload_status = UPLOAD_STATUS_ONGOING;
